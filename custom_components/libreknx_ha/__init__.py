@@ -7,6 +7,7 @@ und Live-Bus-Monitoring — ohne zweiten KNXnet/IP-Tunnel zu belegen.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from pathlib import Path
 from typing import Any
@@ -255,7 +256,8 @@ def ws_subscribe_telegrams(
     unsub_callbacks: list[Any] = []
 
     if xknx is not None and hasattr(xknx, "telegram_queue"):
-        async def _on_xknx_telegram(telegram: Any) -> None:
+        @callback
+        def _on_xknx_telegram(telegram: Any) -> None:
             try:
                 src = str(getattr(telegram, "source_address", "0.0.0"))
                 dst = str(getattr(telegram, "destination_address", "0/0/0"))
@@ -288,7 +290,9 @@ def ws_subscribe_telegrams(
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Telegram forward error: %s", err)
 
-        cb = xknx.telegram_queue.register_telegram_received_cb(_on_xknx_telegram)
+        cb = xknx.telegram_queue.register_telegram_received_cb(
+            _on_xknx_telegram, match_for_outgoing=True
+        )
         unsub_callbacks.append(
             lambda: xknx.telegram_queue.unregister_telegram_received_cb(cb)
         )
@@ -432,25 +436,66 @@ async def ws_write_individual_address(
         connection.send_error(msg["id"], "write_pa_failed", f"PA-Zuweisung fehlgeschlagen: {err}")
 
 
+async def _p2p_request(p2p: Any, payload: Any, expected: Any) -> Any:
+    """Send an APCI request on P2PConnection compatible with xknx 3.x (expected=) and 4.x."""
+    params = inspect.signature(p2p.request).parameters
+    if "expected" in params:
+        telegram = await p2p.request(payload=payload, expected=expected)
+    else:
+        telegram = await p2p.request(payload=payload)
+    return getattr(telegram, "payload", telegram)
+
+
+async def _p2p_send_data(p2p: Any, payload: Any) -> None:
+    """Send an APCI payload without waiting for an APCI response (xknx 3.x & 4.x)."""
+    send_fn = getattr(p2p, "send_data", None) or getattr(p2p, "_send_data", None)
+    if send_fn is None:
+        raise RuntimeError("P2PConnection bietet keine send_data-Methode.")
+    await send_fn(payload)
+
+
+def _format_device_descriptor(desc_resp: Any) -> str:
+    val = getattr(desc_resp, "value", desc_resp)
+    if isinstance(val, int):
+        return f"{val:04X}"
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).hex().upper()
+    return str(val)
+
+
 async def _read_ha_device_info(xknx: Any, target_pa: str) -> dict[str, Any]:
-    from xknx.telegram import IndividualAddress  # type: ignore[import-not-found]
+    from xknx.telegram import IndividualAddress, apci  # type: ignore[import-not-found]
 
     addr = IndividualAddress(target_pa)
     async with xknx.management.connection(address=addr) as p2p:
-        desc = await p2p.request_device_descriptor(descriptor=0)
-        mask_hex = desc.hex().upper() if isinstance(desc, (bytes, bytearray)) else str(desc)
+        desc_resp = await _p2p_request(
+            p2p,
+            apci.DeviceDescriptorRead(descriptor=0),
+            apci.DeviceDescriptorResponse,
+        )
+        mask_hex = _format_device_descriptor(desc_resp)
         mfg_id = None
         serial_hex = None
         try:
-            mfg_bytes = await p2p.request_property_read(object_index=0, property_id=12)
-            if isinstance(mfg_bytes, (bytes, bytearray)) and len(mfg_bytes) >= 2:
+            mfg_resp = await _p2p_request(
+                p2p,
+                apci.PropertyValueRead(object_index=0, property_id=12, count=1, start_index=1),
+                apci.PropertyValueResponse,
+            )
+            mfg_bytes = getattr(mfg_resp, "data", b"") or b""
+            if getattr(mfg_resp, "count", 0) > 0 and isinstance(mfg_bytes, (bytes, bytearray)) and len(mfg_bytes) >= 2:
                 mfg_id = f"M-{int.from_bytes(mfg_bytes[:2], 'big'):04X}"
         except Exception:  # noqa: BLE001
             pass
         try:
-            ser_bytes = await p2p.request_property_read(object_index=0, property_id=11)
-            if isinstance(ser_bytes, (bytes, bytearray)):
-                serial_hex = ser_bytes.hex(" ").upper()
+            ser_resp = await _p2p_request(
+                p2p,
+                apci.PropertyValueRead(object_index=0, property_id=11, count=1, start_index=1),
+                apci.PropertyValueResponse,
+            )
+            ser_bytes = getattr(ser_resp, "data", b"") or b""
+            if getattr(ser_resp, "count", 0) > 0 and isinstance(ser_bytes, (bytes, bytearray)) and len(ser_bytes) > 0:
+                serial_hex = bytes(ser_bytes).hex(" ").upper()
         except Exception:  # noqa: BLE001
             pass
         return {
@@ -527,7 +572,7 @@ async def ws_program_device(
 
     try:
         from xknx.management import procedures  # type: ignore[import-not-found]
-        from xknx.telegram import IndividualAddress  # type: ignore[import-not-found]
+        from xknx.telegram import IndividualAddress, apci  # type: ignore[import-not-found]
 
         if mode in ("full", "pa-only"):
             active = await procedures.nm_individual_address_read(xknx, timeout=1.2)
@@ -626,9 +671,14 @@ async def ws_program_device(
                 raw_bytes = bytes.fromhex(str(op["dataHex"]).replace(" ", ""))
                 if not raw_bytes or len(raw_bytes) > 12:
                     continue
-                await p2p.request_memory_write(address=mem_addr, data=raw_bytes)
-                read_back = await p2p.request_memory_read(address=mem_addr, length=len(raw_bytes))
-                matched = bytes(read_back) == raw_bytes
+                await _p2p_send_data(p2p, apci.MemoryWrite(address=mem_addr, data=raw_bytes))
+                read_resp = await _p2p_request(
+                    p2p,
+                    apci.MemoryRead(address=mem_addr, count=len(raw_bytes)),
+                    apci.MemoryResponse,
+                )
+                read_back = bytes(getattr(read_resp, "data", b"") or b"")
+                matched = read_back == raw_bytes
                 if not matched:
                     write_ok = False
                 total_bytes += len(raw_bytes)
@@ -637,17 +687,17 @@ async def ws_program_device(
                     "service": "A_Memory_Write + Verify",
                     "detail": f"{op.get('label', 'Segment')} @ 0x{mem_addr:04X} ({len(raw_bytes)} B)",
                     "ok": matched,
-                    "responseHex": bytes(read_back).hex(" ").upper(),
+                    "responseHex": read_back.hex(" ").upper(),
                 })
                 order += 1
 
-            await p2p.request_restart()
-            steps.append({
-                "order": order,
-                "service": "A_Restart",
-                "detail": f"Gerät {target_pa} neu gestartet.",
-                "ok": True,
-            })
+        await procedures.dm_restart(xknx, IndividualAddress(target_pa))
+        steps.append({
+            "order": order,
+            "service": "A_Restart",
+            "detail": f"Gerät {target_pa} neu gestartet.",
+            "ok": True,
+        })
 
         if write_ok:
             updated_prog.update({"Prg": True, "Par": True, "Grp": True, "Cfg": True})
@@ -740,19 +790,26 @@ async def ws_read_memory(
     collected: list[int] = []
 
     try:
-        from xknx.telegram import IndividualAddress  # type: ignore[import-not-found]
+        from xknx.telegram import IndividualAddress, apci  # type: ignore[import-not-found]
 
         async with xknx.management.connection(address=IndividualAddress(target_pa)) as p2p:
             offset = 0
             while offset < total_len:
                 chunk_len = min(12, total_len - offset)
-                chunk = await p2p.request_memory_read(
-                    address=(start_addr + offset) & 0xFFFF,
-                    length=chunk_len,
+                chunk_resp = await _p2p_request(
+                    p2p,
+                    apci.MemoryRead(
+                        address=(start_addr + offset) & 0xFFFF,
+                        count=chunk_len,
+                    ),
+                    apci.MemoryResponse,
                 )
-                for b in bytes(chunk):
+                chunk_bytes = bytes(getattr(chunk_resp, "data", b"") or b"")
+                if not chunk_bytes:
+                    break
+                for b in chunk_bytes:
                     collected.append(int(b) & 0xFF)
-                offset += chunk_len
+                offset += len(chunk_bytes)
 
         connection.send_result(
             msg["id"],
@@ -804,26 +861,30 @@ async def ws_openknx_ft_info(
 
     target_pa = msg["physical_address"]
     try:
-        from xknx.telegram import IndividualAddress  # type: ignore[import-not-found]
+        from xknx.telegram import IndividualAddress, apci  # type: ignore[import-not-found]
+
+        if not hasattr(apci, "FunctionPropertyCommand") or not hasattr(apci, "FunctionPropertyStateResponse"):
+            connection.send_result(
+                msg["id"],
+                {
+                    "ok": False,
+                    "info": {
+                        "supported": False,
+                        "error": "Installierte xknx-Version unterstützt keine FunctionProperties (OFM).",
+                    },
+                },
+            )
+            return
 
         async with xknx.management.connection(address=IndividualAddress(target_pa)) as p2p:
-            fn_cmd = getattr(p2p, "request_function_property_command", None)
-            if fn_cmd is None:
-                connection.send_result(
-                    msg["id"],
-                    {
-                        "ok": False,
-                        "info": {
-                            "supported": False,
-                            "error": "Installierte xknx-Version unterstützt keine FunctionProperties (OFM).",
-                        },
-                    },
-                )
-                return
-
-            ver_resp = await fn_cmd(object_index=159, property_id=100, data=b"")
-            raw_ver = bytes(getattr(ver_resp, "data", b"") or b"") if not isinstance(ver_resp, (bytes, bytearray)) else bytes(ver_resp)
-            if not raw_ver:
+            ver_resp = await _p2p_request(
+                p2p,
+                apci.FunctionPropertyCommand(object_index=159, property_id=100, data=b""),
+                apci.FunctionPropertyStateResponse,
+            )
+            return_code = getattr(ver_resp, "return_code", 0)
+            raw_ver = bytes(getattr(ver_resp, "data", b"") or b"")
+            if return_code != 0 or not raw_ver:
                 connection.send_result(
                     msg["id"],
                     {

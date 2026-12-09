@@ -40,6 +40,7 @@ import {
   getVisibleParameters,
 } from '../utils/parameterConditions';
 import { useResizableColumns } from '../hooks/useResizableColumns';
+import { ParameterControl } from './ParameterControl';
 import { ColumnResizeHandle, ResizableSplitHandle } from './ResizableDivider';
 
 interface ParametersViewProps {
@@ -289,7 +290,13 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
   useEffect(() => {
     const firstParam = activeDevice?.parameters[0];
     const firstSec = firstParam ? getNormalizedMenuPath(firstParam)[0] : '';
-    setParamMenuPathFilter(firstSec ? [firstSec] : []);
+    const hasNestedMenus =
+      (activeDevice?.parameters.length ?? 0) > 8 ||
+      (activeDevice?.parameters.some(
+        (p) => (p.menuPath?.length ?? 0) > 1 || Boolean(p.subSection?.trim())
+      ) ??
+        false);
+    setParamMenuPathFilter(hasNestedMenus && firstSec ? [firstSec] : []);
     setCollapsedParamSections({});
     setKoSectionFilter('ALL');
     setParamSearch('');
@@ -397,7 +404,11 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
     return matched.slice(0, 6);
   }, [activeDevice]);
 
-  const showQuickFunctionBar = Boolean(activeDevice && quickFunctionPresets.length > 0);
+  const showQuickFunctionBar = Boolean(
+    activeDevice &&
+      quickFunctionPresets.length > 0 &&
+      (activeDevice.parameters.length > 8 || Boolean(paramSearch.trim()))
+  );
 
   const filteredVisibleComObjects = useMemo(() => {
     if (koSectionFilter === 'ALL') return visibleComObjects;
@@ -901,21 +912,21 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
 
               {/* Status Flags Strip */}
               <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-3 font-mono tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums">
                   <span className="font-sans text-slate-500 dark:text-slate-400">
                     Programmierstatus:
                   </span>
                   {(['Adr', 'Prg', 'Par', 'Grp', 'Cfg'] as const).map((flag) => (
                     <span
                       key={flag}
-                      className={
+                      className={`inline-flex items-center gap-0.5 ${
                         activeDevice.programming[flag]
                           ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
                           : 'text-amber-600 dark:text-amber-400 font-semibold'
-                      }
+                      }`}
                     >
-                      {flag}
-                      {activeDevice.programming[flag] ? '✓' : '○'}
+                      <span>{flag}</span>
+                      <span aria-hidden="true">{activeDevice.programming[flag] ? '✓' : '○'}</span>
                     </span>
                   ))}
                 </div>
@@ -1256,10 +1267,11 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
 
                     <div className="flex flex-col lg:flex-row items-start gap-4">
                       {/* ETS-Style Left Recursive Function & Channel Tree */}
-                      {parameterMenuTree.length > 0 && (
+                      {(parameterMenuTree.length > 1 ||
+                        (parameterMenuTree[0]?.children.length ?? 0) > 0) && (
                         <nav
                           aria-label="Funktionsmenü der Komponente"
-                          className="w-full lg:w-64 xl:w-72 shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
+                          className="w-full lg:w-56 xl:w-64 shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
                         >
                           <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/40 flex items-center justify-between gap-2">
                             <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
@@ -1538,21 +1550,21 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                   </div>
                                 )}
 
-                            <div className="p-4 space-y-5">
+                            <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
                               {group.subClusters.map((sub) => (
-                                <div key={sub.subSection || 'root'} className="space-y-2">
+                                <div key={sub.subSection || 'root'}>
                                   {sub.subSection && (
-                                    <div className="flex items-baseline justify-between gap-2 pb-1.5 border-b border-slate-200 dark:border-slate-800">
-                                      <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                                    <div className="px-4 py-2 bg-slate-50/70 dark:bg-slate-950/35 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2">
+                                      <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
                                         {sub.subSection}
                                       </h3>
-                                      <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                                        {sub.nodes.length} Parameter
+                                      <span className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
+                                        {sub.nodes.length}
                                       </span>
                                     </div>
                                   )}
 
-                                  <div className="border border-slate-200 dark:border-slate-800 rounded-md divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+                                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                                     {sub.nodes.map((node) => {
                                       const { param, depth, conditionText } = node;
                                       const paramError = errorIssues.find(
@@ -1560,22 +1572,19 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                       );
                                       const modified = isParamModified(param);
                                       const showAmberRow = highlightChanges && modified;
-                                      const showSlider =
-                                        param.type === 'number' &&
-                                        param.min !== undefined &&
-                                        param.max !== undefined &&
-                                        param.max - param.min > 1 &&
-                                        (param.uiHint === 'slider' || param.max - param.min <= 50000);
+                                      const isCustomParam = param.id.startsWith('P-CUSTOM-');
+                                      const inputId = `full-param-${param.id}`;
+
                                       const indentClass =
                                         depth >= 2
-                                          ? 'pl-7 sm:pl-9 border-l-2 border-l-sky-300 dark:border-l-sky-700/70'
+                                          ? 'pl-6 sm:pl-8 border-l-2 border-l-sky-300 dark:border-l-sky-700/70'
                                           : depth === 1
-                                          ? 'pl-4 sm:pl-5 border-l-2 border-l-sky-200 dark:border-l-sky-800/70'
+                                          ? 'pl-3.5 sm:pl-4 border-l-2 border-l-sky-200 dark:border-l-sky-800/70'
                                           : '';
                                       const rowBgClass = showAmberRow
-                                        ? 'bg-amber-50/85 dark:bg-amber-950/30 border-l-4 border-l-amber-400 dark:border-l-amber-500'
+                                        ? 'bg-amber-50/70 dark:bg-amber-950/25 shadow-[inset_3px_0_0_0_#f59e0b]'
                                         : depth > 0
-                                        ? 'bg-slate-50/60 dark:bg-slate-950/35'
+                                        ? 'bg-slate-50/50 dark:bg-slate-950/30'
                                         : 'bg-white dark:bg-slate-900';
 
                                       const depSummaryParts: string[] = [];
@@ -1592,33 +1601,20 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                         );
                                       }
 
-                                      const useRadioWidget =
-                                        param.type === 'select' &&
-                                        param.options &&
-                                        param.uiHint === 'radio' &&
-                                        param.options.length > 0 &&
-                                        param.options.length <= 4;
-
-                                      const useSelectCheckbox =
-                                        param.type === 'select' &&
-                                        param.options &&
-                                        param.uiHint === 'checkbox' &&
-                                        param.options.length === 2;
-
                                       return (
                                         <div key={param.id} className={rowBgClass}>
                                           {param.separatorInfo && (
-                                            <div className="px-3.5 py-2 bg-sky-50/70 dark:bg-sky-950/30 border-b border-sky-100 dark:border-sky-900/50 text-[11px] text-sky-900 dark:text-sky-200">
+                                            <div className="px-4 py-2 bg-sky-50/70 dark:bg-sky-950/30 border-b border-sky-100 dark:border-sky-900/50 text-[11px] text-sky-900 dark:text-sky-200">
                                               {param.separatorInfo}
                                             </div>
                                           )}
                                           <div
-                                            className={`px-3.5 py-2.5 transition-colors ${
+                                            className={`px-4 py-3 transition-colors ${
                                               paramError ? 'bg-rose-50/50 dark:bg-rose-950/20' : ''
                                             }`}
                                           >
-                                            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2.5 md:gap-4">
-                                              <div className={`min-w-0 flex-1 space-y-0.5 ${indentClass}`}>
+                                            <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(230px,300px)_auto] items-center gap-3 md:gap-4">
+                                              <div className={`min-w-0 space-y-0.5 ${indentClass}`}>
                                                 {conditionText && (
                                                   <div className="text-[11px] font-medium text-sky-700 dark:text-sky-400">
                                                     ↳ {conditionText}
@@ -1627,9 +1623,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                                 <div className="flex flex-wrap items-center gap-2">
                                                   <label
                                                     htmlFor={
-                                                      useRadioWidget
-                                                        ? `full-param-${param.id}-0`
-                                                        : `full-param-${param.id}`
+                                                      param.uiHint === 'radio' ? `${inputId}-0` : inputId
                                                     }
                                                     title={`${param.name}${
                                                       param.type === 'number' &&
@@ -1640,7 +1634,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                                           })`
                                                         : ''
                                                     }`}
-                                                    className={`text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 ${
+                                                    className={`text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 leading-snug ${
                                                       depth === 0 &&
                                                       (node.totalDependentParamCount > 0 ||
                                                         node.totalDependentCoCount > 0)
@@ -1651,7 +1645,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                                     {param.label}
                                                   </label>
                                                   {showAmberRow && (
-                                                    <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300">
+                                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
                                                       Geändert
                                                     </span>
                                                   )}
@@ -1681,233 +1675,39 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                                 )}
                                               </div>
 
-                                              <div className="flex items-start gap-1.5 md:w-80 shrink-0">
-                                                <div className="flex-1 min-w-0">
-                                                  {useRadioWidget && param.options ? (
-                                                    <div
-                                                      role="radiogroup"
-                                                      aria-label={param.label}
-                                                      className="space-y-1 py-0.5"
-                                                    >
-                                                      {param.options.map((opt, optIdx) => (
-                                                        <label
-                                                          key={opt.value}
-                                                          className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
-                                                        >
-                                                          <input
-                                                            id={
-                                                              optIdx === 0
-                                                                ? `full-param-${param.id}-0`
-                                                                : undefined
-                                                            }
-                                                            type="radio"
-                                                            name={`radio-${param.id}`}
-                                                            value={opt.value}
-                                                            checked={
-                                                              String(param.value) === opt.value
-                                                            }
-                                                            onChange={() =>
-                                                              handleUpdateParameterValue(
-                                                                param.id,
-                                                                opt.value
-                                                              )
-                                                            }
-                                                            className="w-3.5 h-3.5 text-sky-700 border-slate-300 focus:ring-sky-600"
-                                                          />
-                                                          <span>{opt.label}</span>
-                                                        </label>
-                                                      ))}
-                                                    </div>
-                                                  ) : useSelectCheckbox && param.options ? (
-                                                    <label className="inline-flex items-center gap-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
-                                                      <input
-                                                        id={`full-param-${param.id}`}
-                                                        type="checkbox"
-                                                        checked={
-                                                          String(param.value) ===
-                                                          param.options[1].value
-                                                        }
-                                                        onChange={(e) =>
-                                                          handleUpdateParameterValue(
-                                                            param.id,
-                                                            e.target.checked
-                                                              ? param.options![1].value
-                                                              : param.options![0].value
-                                                          )
-                                                        }
-                                                        className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
-                                                      />
-                                                      <span>
-                                                        {param.options.find(
-                                                          (o) => o.value === String(param.value)
-                                                        )?.label ?? String(param.value)}
-                                                      </span>
-                                                    </label>
-                                                  ) : param.type === 'select' && param.options ? (
-                                                    <select
-                                                      id={`full-param-${param.id}`}
-                                                      value={String(param.value)}
-                                                      onChange={(e) =>
-                                                        handleUpdateParameterValue(
-                                                          param.id,
-                                                          e.target.value
-                                                        )
-                                                      }
-                                                      className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
-                                                    >
-                                                      {param.options.map((opt) => (
-                                                        <option key={opt.value} value={opt.value}>
-                                                          {opt.label}
-                                                        </option>
-                                                      ))}
-                                                    </select>
-                                                  ) : param.type === 'boolean' ? (
-                                                    <label className="inline-flex items-center gap-2 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
-                                                      <input
-                                                        id={`full-param-${param.id}`}
-                                                        type="checkbox"
-                                                        checked={Boolean(param.value)}
-                                                        onChange={(e) =>
-                                                          handleUpdateParameterValue(
-                                                            param.id,
-                                                            e.target.checked
-                                                          )
-                                                        }
-                                                        className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
-                                                      />
-                                                      <span>
-                                                        {param.value
-                                                          ? 'Aktiviert (Ein)'
-                                                          : 'Deaktiviert (Aus)'}
-                                                      </span>
-                                                    </label>
-                                                  ) : param.type === 'number' ? (
-                                                    <div className="space-y-1">
-                                                      <div className="flex items-center gap-2">
-                                                        <input
-                                                          id={`full-param-${param.id}`}
-                                                          type="number"
-                                                          value={String(param.value)}
-                                                          onChange={(e) =>
-                                                            handleUpdateParameterValue(
-                                                              param.id,
-                                                              e.target.value === ''
-                                                                ? ''
-                                                                : Number(e.target.value)
-                                                            )
-                                                          }
-                                                          className="w-24 px-2.5 py-1 text-xs font-mono tabular-nums bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
-                                                        />
-                                                        {param.unit && (
-                                                          <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                                                            {param.unit}
-                                                          </span>
-                                                        )}
-                                                        {param.min !== undefined &&
-                                                          param.max !== undefined && (
-                                                            <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500 tabular-nums">
-                                                              ({param.min}–{param.max})
-                                                            </span>
-                                                          )}
-                                                      </div>
-                                                      {showSlider && (
-                                                        <input
-                                                          type="range"
-                                                          aria-label={`${param.label} Schieberegler`}
-                                                          min={param.min}
-                                                          max={param.max}
-                                                          value={Math.min(
-                                                            param.max!,
-                                                            Math.max(
-                                                              param.min!,
-                                                              param.value !== '' &&
-                                                                Number.isFinite(Number(param.value))
-                                                                ? Number(param.value)
-                                                                : param.min!
-                                                            )
-                                                          )}
-                                                          onChange={(e) =>
-                                                            handleUpdateParameterValue(
-                                                              param.id,
-                                                              Number(e.target.value)
-                                                            )
-                                                          }
-                                                          className="w-full accent-sky-700 cursor-pointer"
-                                                        />
-                                                      )}
-                                                    </div>
-                                                  ) : param.unit?.toUpperCase().includes('RGB') ||
-                                                    /^#[0-9A-Fa-f]{6}$/.test(String(param.value)) ? (
-                                                    <div className="flex items-center gap-2">
-                                                      <input
-                                                        type="color"
-                                                        aria-label={`${param.label} Farbauswahl`}
-                                                        value={
-                                                          /^#[0-9A-Fa-f]{6}$/.test(
-                                                            String(param.value)
-                                                          )
-                                                            ? String(param.value)
-                                                            : '#ffffff'
-                                                        }
-                                                        onChange={(e) =>
-                                                          handleUpdateParameterValue(
-                                                            param.id,
-                                                            e.target.value.toUpperCase()
-                                                          )
-                                                        }
-                                                        className="w-7 h-7 p-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 cursor-pointer shrink-0"
-                                                      />
-                                                      <input
-                                                        id={`full-param-${param.id}`}
-                                                        type="text"
-                                                        value={String(param.value)}
-                                                        onChange={(e) =>
-                                                          handleUpdateParameterValue(
-                                                            param.id,
-                                                            e.target.value
-                                                          )
-                                                        }
-                                                        className="flex-1 min-w-0 px-2.5 py-1 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
-                                                      />
-                                                    </div>
-                                                  ) : (
-                                                    <input
-                                                      id={`full-param-${param.id}`}
-                                                      type="text"
-                                                      value={String(param.value)}
-                                                      onChange={(e) =>
-                                                        handleUpdateParameterValue(
-                                                          param.id,
-                                                          e.target.value
-                                                        )
-                                                      }
-                                                      className="w-full px-2.5 py-1 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
-                                                    />
-                                                  )}
-                                                </div>
+                                              <div className="min-w-0">
+                                                <ParameterControl
+                                                  param={param}
+                                                  inputId={inputId}
+                                                  onChange={(val) =>
+                                                    handleUpdateParameterValue(param.id, val)
+                                                  }
+                                                />
+                                              </div>
 
-                                                <div className="flex items-center shrink-0">
-                                                  {modified && param.defaultValue !== undefined && (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() =>
-                                                        handleUpdateParameterValue(
-                                                          param.id,
-                                                          param.defaultValue!
-                                                        )
-                                                      }
-                                                      title={`Auf Standardwert (${String(
-                                                        param.defaultValue
-                                                      )}) zurücksetzen`}
-                                                      aria-label={`Parameter ${param.label} auf Standardwert zurücksetzen`}
-                                                      className="p-1 text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 rounded"
-                                                    >
-                                                      <RotateCcw
-                                                        className="w-3.5 h-3.5"
-                                                        aria-hidden="true"
-                                                      />
-                                                    </button>
-                                                  )}
+                                              <div className="flex items-center justify-end gap-1 md:w-12 shrink-0">
+                                                {modified && param.defaultValue !== undefined && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      handleUpdateParameterValue(
+                                                        param.id,
+                                                        param.defaultValue!
+                                                      )
+                                                    }
+                                                    title={`Auf Standardwert (${String(
+                                                      param.defaultValue
+                                                    )}) zurücksetzen`}
+                                                    aria-label={`Parameter ${param.label} auf Standardwert zurücksetzen`}
+                                                    className="p-1 text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 rounded"
+                                                  >
+                                                    <RotateCcw
+                                                      className="w-3.5 h-3.5"
+                                                      aria-hidden="true"
+                                                    />
+                                                  </button>
+                                                )}
+                                                {isCustomParam && (
                                                   <button
                                                     type="button"
                                                     onClick={() => handleDeleteParameter(param.id)}
@@ -1919,7 +1719,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                                                       aria-hidden="true"
                                                     />
                                                   </button>
-                                                </div>
+                                                )}
                                               </div>
                                             </div>
 
@@ -1937,7 +1737,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                               ))}
 
                               {group.clusterCos.length > 0 && (
-                                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                                <div className="p-4 bg-slate-50/40 dark:bg-slate-950/20 space-y-2.5">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
                                     <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
                                       Zugehörige Kommunikationsobjekte &amp; Gruppenadressen ({group.clusterCos.length})

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Container, Copy, Download, Network, Package, Scale, Terminal, X } from 'lucide-react';
+import { Check, Container, Copy, Download, Network, Package, Terminal, X } from 'lucide-react';
 import { KnxIpInterfaceConfig, KnxProject } from '../types/knx';
 import { generateHacsIntegrationZip, generateHomeAssistantKnxYaml } from '../utils/haExport';
 import { buildKnxdDaemonCommand, deriveKnxdUrl } from '../utils/ipInterfaceConfig';
@@ -19,7 +19,7 @@ export const LinuxOpenSourceModal: React.FC<LinuxOpenSourceModalProps> = ({
   onOpenIpInterface,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<'hacs' | 'docker' | 'licenses' | 'linux'>('hacs');
+  const [activeTab, setActiveTab] = useState<'hacs' | 'docker' | 'linux'>('hacs');
   const [copiedYaml, setCopiedYaml] = useState(false);
 
   const knxYaml = useMemo(() => generateHomeAssistantKnxYaml(project), [project]);
@@ -69,7 +69,7 @@ export const LinuxOpenSourceModal: React.FC<LinuxOpenSourceModalProps> = ({
           <div className="flex items-center gap-2">
             <Terminal className="w-4 h-4 text-sky-700 dark:text-sky-400" aria-hidden="true" />
             <h2 id="linux-oss-title" className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              Home Assistant (HACS), Lizenzen & Linux-Betrieb
+              Home Assistant (HACS), Docker &amp; Linux-Betrieb
             </h2>
           </div>
           <button
@@ -115,20 +115,6 @@ export const LinuxOpenSourceModal: React.FC<LinuxOpenSourceModalProps> = ({
           >
             <Container className="w-3.5 h-3.5" aria-hidden="true" />
             Docker-Server
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'licenses'}
-            onClick={() => setActiveTab('licenses')}
-            className={`inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
-              activeTab === 'licenses'
-                ? 'border-sky-600 text-sky-700 dark:text-sky-300'
-                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Scale className="w-3.5 h-3.5" aria-hidden="true" />
-            Lizenzen & Markenrecht
           </button>
           <button
             type="button"
@@ -258,61 +244,6 @@ docker run -d --name libreknx \\
                   <code className="font-mono">network_mode: host</code> in der{' '}
                   <code className="font-mono">docker-compose.yml</code>. Bei reinem Tunneling (Unicast-UDP) oder Nutzung des Virtuellen Test-Busses reicht das Standard-Bridge-Netzwerk mit Port{' '}
                   <code className="font-mono">3000:3000</code>.
-                </p>
-              </section>
-            </div>
-          )}
-
-          {activeTab === 'licenses' && (
-            <div className="space-y-4">
-              <section className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  1. Quellcode & HACS-Kompatibilität (MIT-Lizenz)
-                </h3>
-                <p>
-                  Der komplette Code dieser Workbench steht unter der <strong>MIT-Lizenz</strong>{' '}
-                  (siehe <code className="font-mono">LICENSE</code>). MIT ist zu 100 % kompatibel mit
-                  Home Assistant (Apache-2.0) und den offiziellen HACS-Richtlinien — du darfst das
-                  Projekt frei auf GitHub veröffentlichen und über HACS verteilen.
-                </p>
-              </section>
-
-              <section className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  2. Markenrecht: „ETS6“ und „KNX“
-                </h3>
-                <p>
-                  <strong>ETS</strong> und das offizielle KNX-Logo sind eingetragene Marken der KNX
-                  Association. Für ein öffentliches Open-Source-Repo oder HACS-Listing darf die App
-                  nicht als offizielles „ETS6“ oder mit dem geschützten KNX-Logo vermarktet werden.
-                  Ein neutraler Name wie <strong>LibreKNX</strong> mit dem Hinweis{' '}
-                  <em>„kompatibel mit .knxproj-Dateien“</em> ist rechtlich sauber.
-                </p>
-              </section>
-
-              <section className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  3. `.knxproj` vs. Hersteller-Kataloge (`.knxprod`) &amp; § 95a UrhG
-                </h3>
-                <p>
-                  Das Parsen unverschlüsselter <code className="font-mono">.knxproj</code>-Projektdateien
-                  (ZIP + XML) und die Nutzung von KNXnet/IP / <code className="font-mono">xknx</code>{' '}
-                  sind im Open-Source-Bereich etabliert. Proprietäre Hersteller-Applikationen (
-                  <code className="font-mono">.knxprod</code>) werden <strong>nicht</strong> im Repo
-                  mitgeliefert; verschlüsselte ETS-Container werden bewusst nicht entschlüsselt. Endnutzer
-                  importieren eigene <code className="font-mono">.knxprod</code>-Dateien rein lokal im Browser.
-                </p>
-              </section>
-
-              <section className="space-y-1">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  4. Datenschutz (DSGVO) &amp; Haftungsausschluss (230 V / DIN VDE)
-                </h3>
-                <p>
-                  Die Anwendung läuft 100 % lokal ohne Cloud-Telemetrie oder Tracking (Details in{' '}
-                  <code className="font-mono">LEGAL_AND_LICENSING.md</code>). Änderungen an realen
-                  230 V / 400 V Elektroinstallationen dürfen ausschließlich durch qualifizierte
-                  Elektrofachkräfte geprüft und in Betrieb genommen werden.
                 </p>
               </section>
             </div>

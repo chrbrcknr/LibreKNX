@@ -163,7 +163,7 @@ export default function App() {
     } catch {
       // Ignore
     }
-    return 390;
+    return 348;
   });
 
   useEffect(() => {
@@ -1122,7 +1122,7 @@ export default function App() {
             <ResizableSplitHandle
               label="Breite des Eigenschaften-Inspektors anpassen"
               width={inspectorWidth}
-              defaultWidth={390}
+              defaultWidth={348}
               minWidth={300}
               maxWidth={580}
               side="right"

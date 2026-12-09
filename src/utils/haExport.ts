@@ -247,6 +247,7 @@ und Live-Bus-Monitoring — ohne zweiten KNXnet/IP-Tunnel zu belegen.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from pathlib import Path
 from typing import Any
@@ -432,6 +433,55 @@ async def ws_write_individual_address(hass: HomeAssistant, connection: websocket
     connection.send_result(msg["id"], {"ok": verified, "steps": [{"order": 1, "service": "A_IndividualAddress_Write", "detail": f"PA {target_pa} zugewiesen.", "ok": verified}]})
 
 
+async def _p2p_request(p2p: Any, payload: Any, expected: Any) -> Any:
+    params = inspect.signature(p2p.request).parameters
+    if "expected" in params:
+        telegram = await p2p.request(payload=payload, expected=expected)
+    else:
+        telegram = await p2p.request(payload=payload)
+    return getattr(telegram, "payload", telegram)
+
+
+async def _p2p_send_data(p2p: Any, payload: Any) -> None:
+    send_fn = getattr(p2p, "send_data", None) or getattr(p2p, "_send_data", None)
+    if send_fn is None:
+        raise RuntimeError("P2PConnection bietet keine send_data-Methode.")
+    await send_fn(payload)
+
+
+def _format_device_descriptor(desc_resp: Any) -> str:
+    val = getattr(desc_resp, "value", desc_resp)
+    if isinstance(val, int):
+        return f"{val:04X}"
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).hex().upper()
+    return str(val)
+
+
+async def _read_ha_device_info(xknx: Any, target_pa: str) -> dict[str, Any]:
+    from xknx.telegram import IndividualAddress, apci
+    async with xknx.management.connection(address=IndividualAddress(target_pa)) as p2p:
+        desc_resp = await _p2p_request(p2p, apci.DeviceDescriptorRead(descriptor=0), apci.DeviceDescriptorResponse)
+        mask = _format_device_descriptor(desc_resp)
+        mfg_id = None
+        serial_hex = None
+        try:
+            mfg_resp = await _p2p_request(p2p, apci.PropertyValueRead(object_index=0, property_id=12, count=1, start_index=1), apci.PropertyValueResponse)
+            mfg_bytes = getattr(mfg_resp, "data", b"") or b""
+            if getattr(mfg_resp, "count", 0) > 0 and isinstance(mfg_bytes, (bytes, bytearray)) and len(mfg_bytes) >= 2:
+                mfg_id = f"M-{int.from_bytes(mfg_bytes[:2], 'big'):04X}"
+        except Exception:
+            pass
+        try:
+            ser_resp = await _p2p_request(p2p, apci.PropertyValueRead(object_index=0, property_id=11, count=1, start_index=1), apci.PropertyValueResponse)
+            ser_bytes = getattr(ser_resp, "data", b"") or b""
+            if getattr(ser_resp, "count", 0) > 0 and isinstance(ser_bytes, (bytes, bytearray)) and len(ser_bytes) > 0:
+                serial_hex = bytes(ser_bytes).hex(" ").upper()
+        except Exception:
+            pass
+        return {"physicalAddress": target_pa, "reachable": True, "maskVersion": mask, "manufacturerId": mfg_id, "serialNumberHex": serial_hex}
+
+
 @websocket_api.websocket_command({vol.Required("type"): "libreknx_ha/read_device_info", vol.Required("physical_address"): str})
 @websocket_api.async_response
 async def ws_read_device_info(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
@@ -439,15 +489,12 @@ async def ws_read_device_info(hass: HomeAssistant, connection: websocket_api.Act
     if xknx is None:
         connection.send_error(msg["id"], "knx_not_loaded", "HA KNX (xknx) ist nicht aktiv.")
         return
-    from xknx.telegram import IndividualAddress
     target_pa = msg["physical_address"]
     try:
-        async with xknx.management.connection(address=IndividualAddress(target_pa)) as p2p:
-            desc = await p2p.request_device_descriptor(descriptor=0)
-            mask = desc.hex().upper() if isinstance(desc, (bytes, bytearray)) else str(desc)
-            connection.send_result(msg["id"], {"ok": True, "info": {"physicalAddress": target_pa, "reachable": True, "maskVersion": mask}})
+        info = await _read_ha_device_info(xknx, target_pa)
+        connection.send_result(msg["id"], {"ok": True, "info": info})
     except Exception as err:
-        connection.send_result(msg["id"], {"ok": False, "info": {"physicalAddress": target_pa, "reachable": False, "error": str(err)}})
+        connection.send_result(msg["id"], {"ok": False, "info": {"physicalAddress": target_pa, "reachable": False, "error": f"Geräteabfrage fehlgeschlagen: {err}"}})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "libreknx_ha/program_device", vol.Required("physical_address"): str, vol.Optional("mode", default="full"): str, vol.Optional("writes", default=[]): list, vol.Optional("reason_if_unavailable"): str})
@@ -457,25 +504,58 @@ async def ws_program_device(hass: HomeAssistant, connection: websocket_api.Activ
     if xknx is None:
         connection.send_error(msg["id"], "knx_not_loaded", "HA KNX (xknx) ist nicht aktiv.")
         return
-    from xknx.telegram import IndividualAddress
+    from xknx.management import procedures
+    from xknx.telegram import IndividualAddress, apci
     target_pa = msg["physical_address"]
+    mode = msg["mode"]
     writes = msg.get("writes", [])
     steps = []
+    updated_prog: dict[str, bool] = {}
+    order = 1
+    if mode in ("full", "pa-only"):
+        active = await procedures.nm_individual_address_read(xknx, timeout=1.2)
+        if len(active) == 1:
+            await procedures.nm_individual_address_write(xknx, IndividualAddress(target_pa))
+            updated_prog["Adr"] = True
+            steps.append({"order": order, "service": "A_IndividualAddress_Write", "detail": f"PA {target_pa} über xknx zugewiesen.", "ok": True})
+        else:
+            steps.append({"order": order, "service": "A_IndividualAddress_Read", "detail": "Kein eindeutiges Gerät im Programmiermodus.", "ok": False})
+        order += 1
+    try:
+        info = await _read_ha_device_info(xknx, target_pa)
+        updated_prog["Adr"] = True
+        steps.append({"order": order, "service": "A_DeviceDescriptor_Read", "detail": f"Gerät {target_pa} erreichbar (Maske {info.get('maskVersion', '—')}).", "ok": True, "responseHex": info.get("maskVersion")})
+        order += 1
+    except Exception as info_err:
+        steps.append({"order": order, "service": "A_DeviceDescriptor_Read", "detail": f"Gerät {target_pa} nicht erreichbar: {info_err}", "ok": False})
+        connection.send_result(msg["id"], {"ok": False, "physicalAddress": target_pa, "mode": mode, "updatedProgramming": updated_prog, "steps": steps, "summary": f"Gerät {target_pa} über HA xknx nicht erreichbar."})
+        return
+    if mode in ("verify", "pa-only"):
+        connection.send_result(msg["id"], {"ok": True, "physicalAddress": target_pa, "mode": mode, "updatedProgramming": updated_prog, "deviceInfo": info, "steps": steps, "summary": f"Gerät {target_pa} über HA xknx geprüft (Maske {info.get('maskVersion', '—')})."})
+        return
     if not writes:
-        connection.send_result(msg["id"], {"ok": False, "physicalAddress": target_pa, "mode": msg["mode"], "updatedProgramming": {}, "steps": [{"order": 1, "service": "Memory-Image Check", "detail": msg.get("reason_if_unavailable") or "Kein .knxprod Memory-Layout vorhanden.", "ok": False}], "summary": "Kein .knxprod Speicher-Layout vorhanden."})
+        steps.append({"order": order, "service": "Memory-Image Check", "detail": msg.get("reason_if_unavailable") or "Kein unverschlüsseltes .knxprod Memory-Layout vorhanden.", "ok": False})
+        connection.send_result(msg["id"], {"ok": False, "physicalAddress": target_pa, "mode": mode, "updatedProgramming": updated_prog, "deviceInfo": info, "steps": steps, "summary": "Kein unverschlüsseltes .knxprod Memory-Layout vorhanden."})
         return
     write_ok = True
     async with xknx.management.connection(address=IndividualAddress(target_pa)) as p2p:
-        for idx, op in enumerate(writes, start=1):
+        for op in writes:
             raw_bytes = bytes.fromhex(str(op["dataHex"]).replace(" ", ""))
-            await p2p.request_memory_write(address=int(op["address"]), data=raw_bytes)
-            rb = await p2p.request_memory_read(address=int(op["address"]), length=len(raw_bytes))
-            ok = bytes(rb) == raw_bytes
+            if not raw_bytes or len(raw_bytes) > 12:
+                continue
+            await _p2p_send_data(p2p, apci.MemoryWrite(address=int(op["address"]), data=raw_bytes))
+            rb_resp = await _p2p_request(p2p, apci.MemoryRead(address=int(op["address"]), count=len(raw_bytes)), apci.MemoryResponse)
+            rb_bytes = bytes(getattr(rb_resp, "data", b"") or b"")
+            ok = rb_bytes == raw_bytes
             if not ok:
                 write_ok = False
-            steps.append({"order": idx, "service": "A_Memory_Write + Verify", "detail": op.get("label", "Segment"), "ok": ok})
-        await p2p.request_restart()
-    connection.send_result(msg["id"], {"ok": write_ok, "physicalAddress": target_pa, "mode": msg["mode"], "updatedProgramming": {"Adr": True, "Prg": write_ok, "Par": write_ok, "Grp": write_ok, "Cfg": write_ok} if write_ok else {}, "steps": steps, "summary": f"Download über HA xknx für {target_pa} {'abgeschlossen' if write_ok else 'fehlgeschlagen'}."})
+            steps.append({"order": order, "service": "A_Memory_Write + Verify", "detail": op.get("label", "Segment"), "ok": ok})
+            order += 1
+    await procedures.dm_restart(xknx, IndividualAddress(target_pa))
+    steps.append({"order": order, "service": "A_Restart", "detail": f"Gerät {target_pa} neu gestartet.", "ok": True})
+    if write_ok:
+        updated_prog.update({"Prg": True, "Par": True, "Grp": True, "Cfg": True})
+    connection.send_result(msg["id"], {"ok": write_ok, "physicalAddress": target_pa, "mode": mode, "updatedProgramming": updated_prog, "deviceInfo": info, "steps": steps, "summary": f"Download über HA xknx für {target_pa} {'abgeschlossen' if write_ok else 'fehlgeschlagen'}."})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "libreknx_ha/scan_line", vol.Optional("area", default=1): int, vol.Optional("line", default=1): int, vol.Optional("start_device", default=0): int, vol.Optional("end_device", default=31): int})
@@ -485,7 +565,6 @@ async def ws_scan_line(hass: HomeAssistant, connection: websocket_api.ActiveConn
     if xknx is None:
         connection.send_error(msg["id"], "knx_not_loaded", "HA KNX (xknx) ist nicht aktiv.")
         return
-    from xknx.telegram import IndividualAddress
     area, line, start_dev, end_dev = int(msg["area"]), int(msg["line"]), int(msg["start_device"]), int(msg["end_device"])
     if end_dev < start_dev or (end_dev - start_dev + 1) > 64:
         connection.send_error(msg["id"], "invalid_range", "Maximal 64 Geräteadressen pro Bus-Scan.")
@@ -494,10 +573,9 @@ async def ws_scan_line(hass: HomeAssistant, connection: websocket_api.ActiveConn
     for dev in range(start_dev, end_dev + 1):
         pa = f"{area}.{line}.{dev}"
         try:
-            async with xknx.management.connection(address=IndividualAddress(pa)) as p2p:
-                desc = await asyncio.wait_for(p2p.request_device_descriptor(descriptor=0), timeout=0.65)
-                mask = desc.hex().upper() if isinstance(desc, (bytes, bytearray)) else str(desc)
-                devices.append({"physicalAddress": pa, "reachable": True, "maskVersion": mask})
+            info = await asyncio.wait_for(_read_ha_device_info(xknx, pa), timeout=0.65)
+            if info.get("reachable"):
+                devices.append(info)
         except Exception:
             continue
     connection.send_result(msg["id"], {"ok": True, "devices": devices})
@@ -510,7 +588,7 @@ async def ws_read_memory(hass: HomeAssistant, connection: websocket_api.ActiveCo
     if xknx is None:
         connection.send_error(msg["id"], "knx_not_loaded", "HA KNX (xknx) ist nicht aktiv.")
         return
-    from xknx.telegram import IndividualAddress
+    from xknx.telegram import IndividualAddress, apci
     target_pa, start_addr, total_len = msg["physical_address"], max(0, min(0xFFFF, int(msg["address"]))), max(1, min(256, int(msg["length"])))
     collected: list[int] = []
     try:
@@ -518,9 +596,12 @@ async def ws_read_memory(hass: HomeAssistant, connection: websocket_api.ActiveCo
             offset = 0
             while offset < total_len:
                 chunk_len = min(12, total_len - offset)
-                chunk = await p2p.request_memory_read(address=(start_addr + offset) & 0xFFFF, length=chunk_len)
-                collected.extend(int(b) & 0xFF for b in bytes(chunk))
-                offset += chunk_len
+                chunk_resp = await _p2p_request(p2p, apci.MemoryRead(address=(start_addr + offset) & 0xFFFF, count=chunk_len), apci.MemoryResponse)
+                chunk_bytes = bytes(getattr(chunk_resp, "data", b"") or b"")
+                if not chunk_bytes:
+                    break
+                collected.extend(int(b) & 0xFF for b in chunk_bytes)
+                offset += len(chunk_bytes)
         connection.send_result(msg["id"], {"ok": True, "result": {"physicalAddress": target_pa, "address": start_addr, "length": len(collected), "dataHex": bytes(collected).hex(" ").upper(), "bytes": collected}})
     except Exception as err:
         connection.send_result(msg["id"], {"ok": False, "result": {"physicalAddress": target_pa, "address": start_addr, "length": len(collected), "dataHex": bytes(collected).hex(" ").upper(), "bytes": collected, "error": str(err)}})
@@ -533,17 +614,17 @@ async def ws_openknx_ft_info(hass: HomeAssistant, connection: websocket_api.Acti
     if xknx is None:
         connection.send_error(msg["id"], "knx_not_loaded", "HA KNX (xknx) ist nicht aktiv.")
         return
-    from xknx.telegram import IndividualAddress
+    from xknx.telegram import IndividualAddress, apci
     target_pa = msg["physical_address"]
     try:
+        if not hasattr(apci, "FunctionPropertyCommand") or not hasattr(apci, "FunctionPropertyStateResponse"):
+            connection.send_result(msg["id"], {"ok": False, "info": {"supported": False, "error": "xknx unterstützt keine FunctionProperties."}})
+            return
         async with xknx.management.connection(address=IndividualAddress(target_pa)) as p2p:
-            fn_cmd = getattr(p2p, "request_function_property_command", None)
-            if fn_cmd is None:
-                connection.send_result(msg["id"], {"ok": False, "info": {"supported": False, "error": "xknx unterstützt keine FunctionProperties."}})
-                return
-            ver_resp = await fn_cmd(object_index=159, property_id=100, data=b"")
-            raw_ver = bytes(getattr(ver_resp, "data", b"") or b"") if not isinstance(ver_resp, (bytes, bytearray)) else bytes(ver_resp)
-            connection.send_result(msg["id"], {"ok": bool(raw_ver), "info": {"supported": bool(raw_ver), "versionHex": raw_ver.hex(" ").upper() if raw_ver else None, "listing": []}})
+            ver_resp = await _p2p_request(p2p, apci.FunctionPropertyCommand(object_index=159, property_id=100, data=b""), apci.FunctionPropertyStateResponse)
+            rc = getattr(ver_resp, "return_code", 0)
+            raw_ver = bytes(getattr(ver_resp, "data", b"") or b"")
+            connection.send_result(msg["id"], {"ok": rc == 0 and bool(raw_ver), "info": {"supported": rc == 0 and bool(raw_ver), "versionHex": raw_ver.hex(" ").upper() if raw_ver else None, "listing": []}})
     except Exception as err:
         connection.send_result(msg["id"], {"ok": False, "info": {"supported": False, "error": str(err)}})
 `;

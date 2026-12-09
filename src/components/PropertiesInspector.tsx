@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, Link2, Trash2, Unlink } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, Link2, RotateCcw, Trash2, Unlink } from 'lucide-react';
 import {
   BuildingSpace,
   ComObjectFlags,
@@ -19,12 +19,14 @@ import {
   summarizeDeviceComObjects,
 } from '../utils/comObjectSummary';
 import {
+  buildClusterParameterTree,
   describeConditions,
   getVisibleComObjects,
   getVisibleParameters,
 } from '../utils/parameterConditions';
 import { UI_TEXT } from '../i18n/translations';
 import { ProjectVersionSnapshot } from '../utils/versionHistory';
+import { ParameterControl } from './ParameterControl';
 import { VersionHistory } from './VersionHistory';
 
 interface PropertiesInspectorProps {
@@ -58,7 +60,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
   groupAddresses,
   spaces,
   language,
-  width = 390,
+  width = 348,
   onUpdateDevice,
   onDeleteDevice,
   onProgramDevice,
@@ -239,21 +241,21 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
           </button>
         </div>
 
-        {/* Programming status row (unboxed tabular text) */}
-        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-          <span className="text-slate-500 dark:text-slate-400">Status Flags:</span>
-          <div className="flex items-center gap-2 font-mono tabular-nums">
+        {/* Programming status row */}
+        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+          <span className="text-slate-500 dark:text-slate-400 shrink-0">Status:</span>
+          <div className="flex flex-wrap items-center justify-end gap-x-2.5 gap-y-1 font-mono tabular-nums">
             {(['Adr', 'Prg', 'Par', 'Grp', 'Cfg'] as const).map((flag) => (
               <span
                 key={flag}
-                className={
+                className={`inline-flex items-center gap-0.5 ${
                   device.programming[flag]
                     ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                    : 'text-amber-600 dark:text-amber-400'
-                }
+                    : 'text-amber-600 dark:text-amber-400 font-medium'
+                }`}
               >
-                {flag}
-                {device.programming[flag] ? '✓' : '○'}
+                <span>{flag}</span>
+                <span aria-hidden="true">{device.programming[flag] ? '✓' : '○'}</span>
               </span>
             ))}
           </div>
@@ -739,120 +741,171 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
           );
         })()}
 
-        {inspectorTab === 'parameters' && (
-          <div className="space-y-4">
-            {onOpenParametersPage && (
-              <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Kompakt-Ansicht
-                </span>
-                <button
-                  type="button"
-                  onClick={onOpenParametersPage}
-                  className="text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline"
-                >
-                  Parameter-Seite öffnen →
-                </button>
-              </div>
-            )}
-            {activeParameters.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
-                Keine Geräteparameter im Applikationsprogramm hinterlegt.
-              </p>
-            ) : (
-              activeParameters.map((param) => {
-                const paramPath = [param.section, param.subSection].filter(Boolean).join(' · ');
-                const paramCond = describeConditions(param.visibleWhen, allParamById);
-                return (
-                <div key={param.id} className="space-y-1.5">
-                  {paramPath && (
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {paramPath}
-                    </div>
-                  )}
-                  {paramCond && (
-                    <div className="text-[11px] text-sky-700 dark:text-sky-400">
-                      ↳ {language === 'en' ? 'Requires:' : 'Bedingt durch:'} {paramCond}
-                    </div>
-                  )}
-                  <label
-                    htmlFor={`param-${param.id}`}
-                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                  >
-                    {param.label}
-                    {param.unit ? ` (${param.unit})` : ''}
-                  </label>
+        {inspectorTab === 'parameters' && (() => {
+          const isParamChanged = (p: DeviceParameter): boolean => {
+            if (p.defaultValue === undefined) return false;
+            if (p.type === 'boolean') return Boolean(p.value) !== Boolean(p.defaultValue);
+            if (p.type === 'number') return Number(p.value) !== Number(p.defaultValue);
+            return String(p.value) !== String(p.defaultValue);
+          };
 
-                  {param.type === 'select' && param.options ? (
-                    <select
-                      id={`param-${param.id}`}
-                      value={String(param.value)}
-                      onChange={(e) => {
-                        const updatedParams = device.parameters.map((p) =>
-                          p.id === param.id ? { ...p, value: e.target.value } : p
-                        );
-                        onUpdateDevice({
-                          ...device,
-                          parameters: updatedParams,
-                          programming: { ...device.programming, Par: false },
-                        });
-                      }}
-                      className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
-                    >
-                      {param.options.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  ) : param.type === 'boolean' ? (
-                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                      <input
-                        id={`param-${param.id}`}
-                        type="checkbox"
-                        checked={Boolean(param.value)}
-                        onChange={(e) => {
-                          const updatedParams = device.parameters.map((p) =>
-                            p.id === param.id ? { ...p, value: e.target.checked } : p
-                          );
-                          onUpdateDevice({
-                            ...device,
-                            parameters: updatedParams,
-                            programming: { ...device.programming, Par: false },
-                          });
-                        }}
-                        className="rounded border-slate-300 text-sky-600 focus:ring-sky-600"
-                      />
-                      <span>Aktiviert</span>
-                    </label>
-                  ) : (
-                    <input
-                      id={`param-${param.id}`}
-                      type={param.type === 'number' ? 'number' : 'text'}
-                      min={param.min}
-                      max={param.max}
-                      value={String(param.value)}
-                      onChange={(e) => {
-                        const val =
-                          param.type === 'number' ? Number(e.target.value) : e.target.value;
-                        const updatedParams = device.parameters.map((p) =>
-                          p.id === param.id ? { ...p, value: val } : p
-                        );
-                        onUpdateDevice({
-                          ...device,
-                          parameters: updatedParams,
-                          programming: { ...device.programming, Par: false },
-                        });
-                      }}
-                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
-                    />
+          const updateParamVal = (paramId: string, nextVal: string | number | boolean) => {
+            const updatedParams = device.parameters.map((p) =>
+              p.id === paramId ? { ...p, value: nextVal } : p
+            );
+            onUpdateDevice({
+              ...device,
+              parameters: updatedParams,
+              programming: { ...device.programming, Par: false },
+            });
+          };
+
+          const sectionMap = new Map<string, DeviceParameter[]>();
+          for (const p of activeParameters) {
+            const secName = p.section?.trim() || 'Allgemein';
+            const list = sectionMap.get(secName);
+            if (list) list.push(p);
+            else sectionMap.set(secName, [p]);
+          }
+          const sectionGroups = Array.from(sectionMap.entries()).map(([section, items]) => ({
+            section,
+            nodes: buildClusterParameterTree(
+              items,
+              device.parameters,
+              activeComObjects,
+              device.comObjects
+            ),
+          }));
+          const modifiedCount = activeParameters.filter(isParamChanged).length;
+
+          return (
+            <div className="space-y-3.5">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800 text-[11px]">
+                <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                  {activeParameters.length} aktiv
+                  {modifiedCount > 0 && (
+                    <span className="ml-1.5 text-amber-700 dark:text-amber-400 font-semibold">
+                      · {modifiedCount} geändert
+                    </span>
                   )}
-                </div>
-                );
-              })
-            )}
-          </div>
-        )}
+                </span>
+                {onOpenParametersPage && (
+                  <button
+                    type="button"
+                    onClick={onOpenParametersPage}
+                    className="text-xs font-semibold text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
+                  >
+                    Vollansicht öffnen →
+                  </button>
+                )}
+              </div>
+
+              {activeParameters.length === 0 ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
+                  Keine Geräteparameter im Applikationsprogramm hinterlegt.
+                </p>
+              ) : (
+                sectionGroups.map((group) => (
+                  <section
+                    key={group.section}
+                    className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden"
+                  >
+                    <header className="px-3 py-2 bg-slate-50/90 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <h3 className="text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300 truncate">
+                        {group.section}
+                      </h3>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+                        {group.nodes.length}
+                      </span>
+                    </header>
+
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {group.nodes.map((node) => {
+                        const { param, depth, conditionText } = node;
+                        const modified = isParamChanged(param);
+                        const inputId = `param-${param.id}`;
+
+                        return (
+                          <div
+                            key={param.id}
+                            className={`transition-colors ${
+                              modified
+                                ? 'bg-amber-50/60 dark:bg-amber-950/20 shadow-[inset_3px_0_0_0_#f59e0b]'
+                                : ''
+                            }`}
+                          >
+                            {param.separatorInfo && (
+                              <div className="px-3 py-1.5 bg-sky-50/70 dark:bg-sky-950/30 border-b border-sky-100 dark:border-sky-900/50 text-[11px] text-sky-900 dark:text-sky-200">
+                                {param.separatorInfo}
+                              </div>
+                            )}
+                            <div className="px-3 py-2.5 space-y-2">
+                              <div
+                                className={
+                                  depth > 0
+                                    ? 'pl-2.5 border-l-2 border-l-sky-300 dark:border-l-sky-700/70 space-y-0.5'
+                                    : 'space-y-0.5'
+                                }
+                              >
+                                {param.subSection && (
+                                  <div className="text-[10px] font-medium text-slate-400 dark:text-slate-500 truncate">
+                                    {param.subSection}
+                                  </div>
+                                )}
+                                {conditionText && (
+                                  <div className="text-[11px] font-medium text-sky-700 dark:text-sky-400 leading-snug">
+                                    ↳ {language === 'en' ? 'Requires:' : 'Bedingt durch:'} {conditionText}
+                                  </div>
+                                )}
+                                <div className="flex items-start justify-between gap-2">
+                                  <label
+                                    htmlFor={
+                                      param.uiHint === 'radio' ? `${inputId}-0` : inputId
+                                    }
+                                    className="text-xs font-medium text-slate-800 dark:text-slate-200 leading-snug"
+                                  >
+                                    {param.label}
+                                  </label>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {modified && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                                        Geändert
+                                      </span>
+                                    )}
+                                    {modified && param.defaultValue !== undefined && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateParamVal(param.id, param.defaultValue!)
+                                        }
+                                        title={`Standard: ${String(param.defaultValue)}`}
+                                        aria-label={`Parameter ${param.label} zurücksetzen`}
+                                        className="p-0.5 text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 rounded"
+                                      >
+                                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <ParameterControl
+                                param={param}
+                                inputId={inputId}
+                                compact
+                                onChange={(val) => updateParamVal(param.id, val)}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))
+              )}
+            </div>
+          );
+        })()}
 
         {inspectorTab === 'general' && (
           <div className="space-y-4">
@@ -924,10 +977,22 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
               </select>
             </div>
 
-            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-1">
-              <div>Bestellnummer: {device.orderNumber}</div>
-              <div>Beschreibung: {device.description || '—'}</div>
-            </div>
+            <dl className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 divide-y divide-slate-200/70 dark:divide-slate-800 text-xs">
+              <div className="px-3 py-2 flex items-center justify-between gap-2">
+                <dt className="text-slate-500 dark:text-slate-400">Bestellnummer</dt>
+                <dd className="font-mono text-slate-800 dark:text-slate-200">{device.orderNumber}</dd>
+              </div>
+              <div className="px-3 py-2 flex items-center justify-between gap-2">
+                <dt className="text-slate-500 dark:text-slate-400">Bus-Medium</dt>
+                <dd className="font-mono text-slate-800 dark:text-slate-200">{device.medium}</dd>
+              </div>
+              <div className="px-3 py-2 space-y-0.5">
+                <dt className="text-slate-500 dark:text-slate-400">Beschreibung</dt>
+                <dd className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                  {device.description || '—'}
+                </dd>
+              </div>
+            </dl>
 
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
               <button
