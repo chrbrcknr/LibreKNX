@@ -60,6 +60,7 @@ interface ParametersViewProps {
     flag: keyof ComObjectFlags
   ) => void;
   onOpenIpInterface: () => void;
+  onOpenCatalogForDevice?: (deviceId: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -76,6 +77,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
   onUnlinkGroupAddress,
   onToggleComFlag,
   onOpenIpInterface,
+  onOpenCatalogForDevice,
   onNotify,
 }) => {
   const [sidebarFilter, setSidebarFilter] = useState<'all' | 'pending'>('all');
@@ -1161,13 +1163,23 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
             {activeSubTab === 'params' && (
               <div className="space-y-4">
                 {activeDevice.parameters.length === 0 ? (
-                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-8 text-center space-y-2">
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-8 text-center space-y-3">
                     <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
                       Noch keine Geräteparameter definiert
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                      Importiere eine Hersteller-.knxprod Datei im Produktkatalog oder füge über „Parameter +“ eigene Konfigurationswerte hinzu.
+                      Importiere eine Hersteller-.knxprod Datei im Produktkatalog und verknüpfe sie direkt mit diesem Gerät, oder füge über „Parameter +“ eigene Konfigurationswerte hinzu.
                     </p>
+                    {onOpenCatalogForDevice && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenCatalogForDevice(activeDevice.id)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md transition-colors"
+                      >
+                        <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        Produktdatenbank / .knxprod mit diesem Gerät verknüpfen
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <>

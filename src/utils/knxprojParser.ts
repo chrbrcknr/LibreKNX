@@ -180,6 +180,44 @@ function findFirst(node: XmlNode, tagName: string): XmlNode | undefined {
   return undefined;
 }
 
+function parseGroupAddressAttr(raw?: string): { main: number; middle: number; sub: number; address: string } {
+  const trimmed = (raw ?? '').trim();
+  const slashMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{1,3})$/);
+  if (slashMatch) {
+    const main = Number(slashMatch[1]);
+    const middle = Number(slashMatch[2]);
+    const sub = Number(slashMatch[3]);
+    return { main, middle, sub, address: `${main}/${middle}/${sub}` };
+  }
+  const twoLevelMatch = trimmed.match(/^(\d{1,2})\/(\d{1,4})$/);
+  if (twoLevelMatch) {
+    const main = Number(twoLevelMatch[1]);
+    const combined = Number(twoLevelMatch[2]);
+    const middle = (combined >> 8) & 0x07;
+    const sub = combined & 0xff;
+    return { main, middle, sub, address: `${main}/${middle}/${sub}` };
+  }
+  const numeric = Number(trimmed);
+  return uint16ToGroupAddress(Number.isFinite(numeric) ? numeric : 0);
+}
+
+function normalizeEtsObjectSize(rawSize?: string, fallbackDpt?: string): string {
+  if (rawSize) {
+    const m = rawSize.trim().match(/^(\d+)\s*(Bit|Byte)s?$/i);
+    if (m) {
+      return `${m[1]} ${m[2].toLowerCase() === 'bit' ? 'Bit' : 'Byte'}`;
+    }
+  }
+  if (fallbackDpt) {
+    if (fallbackDpt.startsWith('1.')) return '1 Bit';
+    if (fallbackDpt.startsWith('3.')) return '4 Bit';
+    if (fallbackDpt.startsWith('9.')) return '2 Byte';
+    if (fallbackDpt.startsWith('14.')) return '4 Byte';
+    if (fallbackDpt.startsWith('16.')) return '14 Byte';
+  }
+  return '1 Byte';
+}
+
 export interface ParsedKnxprojResult {
   project: KnxProject;
   diagnostics: KnxprojImportDiagnostics;
@@ -298,100 +336,116 @@ export function parseEtsXmlStrings(
   const groupAddressStyle =
     projectInfoNode?.attrs['GroupAddressStyle'] === 'TwoLevel' ? 'TwoLevel' : 'ThreeLevel';
 
-  // 1. Parse GroupAddresses & GroupRanges
+  // 1. Parse GroupAddresses & GroupRanges (supports 3-level, 2-level, or nested free GroupRanges)
   const groupRanges: GroupRange[] = [];
   const groupAddresses: GroupAddress[] = [];
+  const seenGaIds = new Set<string>();
   const gaContainer = findFirst(zeroDoc, 'GroupAddresses');
+
+  const pushGroupAddressNode = (gaNode: XmlNode) => {
+    const decoded = parseGroupAddressAttr(gaNode.attrs['Address']);
+    const id = gaNode.attrs['Id'] || `GA-${decoded.address}`;
+    if (seenGaIds.has(id)) return;
+    seenGaIds.add(id);
+    groupAddresses.push({
+      id,
+      main: decoded.main,
+      middle: decoded.middle,
+      sub: decoded.sub,
+      address: decoded.address,
+      name: gaNode.attrs['Name'] || `GA ${decoded.address}`,
+      dpt: normalizeDptFromEts(gaNode.attrs['DatapointType']),
+      description: gaNode.attrs['Description'] || '',
+      central: gaNode.attrs['Central'] === 'true',
+      unfiltered: gaNode.attrs['Unfiltered'] === 'true',
+    });
+  };
+
+  const walkGroupRange = (rangeNode: XmlNode, depth: number, parentMain?: number) => {
+    const rangeStart = Number(rangeNode.attrs['RangeStart'] ?? 0);
+    const rangeEnd = Number(rangeNode.attrs['RangeEnd'] ?? rangeStart + (depth === 0 ? 2047 : 255));
+    const mainNum = depth === 0 ? (rangeStart >> 11) & 0x1f : parentMain ?? ((rangeStart >> 11) & 0x1f);
+    const midNum = (rangeStart >> 8) & 0x07;
+
+    if (depth === 0) {
+      groupRanges.push({
+        id: rangeNode.attrs['Id'] || `GR-M-${mainNum}`,
+        level: 'main',
+        start: rangeStart,
+        end: rangeEnd,
+        mainNumber: mainNum,
+        name: rangeNode.attrs['Name'] || `Hauptgruppe ${mainNum}`,
+      });
+    } else if (depth === 1) {
+      groupRanges.push({
+        id: rangeNode.attrs['Id'] || `GR-MID-${mainNum}-${midNum}`,
+        level: 'middle',
+        start: rangeStart,
+        end: rangeEnd,
+        mainNumber: mainNum,
+        middleNumber: midNum,
+        name: rangeNode.attrs['Name'] || `Mittelgruppe ${mainNum}/${midNum}`,
+      });
+    }
+
+    for (const child of rangeNode.children) {
+      if (child.tag === 'GroupRange') {
+        walkGroupRange(child, depth + 1, mainNum);
+      } else if (child.tag === 'GroupAddress') {
+        pushGroupAddressNode(child);
+      }
+    }
+  };
 
   if (gaContainer) {
     const mainRanges = gaContainer.children
       .filter((c) => c.tag === 'GroupRanges')
       .flatMap((gr) => gr.children.filter((c) => c.tag === 'GroupRange'));
-
     const directRanges = gaContainer.children.filter((c) => c.tag === 'GroupRange');
     const topRanges = mainRanges.length > 0 ? mainRanges : directRanges;
 
-    for (const mainRange of topRanges) {
-      const rangeStart = Number(mainRange.attrs['RangeStart'] ?? 0);
-      const rangeEnd = Number(mainRange.attrs['RangeEnd'] ?? rangeStart + 2047);
-      const mainNum = (rangeStart >> 11) & 0x1f;
-      groupRanges.push({
-        id: mainRange.attrs['Id'] || `GR-M-${mainNum}`,
-        level: 'main',
-        start: rangeStart,
-        end: rangeEnd,
-        mainNumber: mainNum,
-        name: mainRange.attrs['Name'] || `Hauptgruppe ${mainNum}`,
-      });
+    for (const topRange of topRanges) {
+      walkGroupRange(topRange, 0);
+    }
 
-      const subRanges = mainRange.children.filter((c) => c.tag === 'GroupRange');
-      for (const midRange of subRanges) {
-        const mStart = Number(midRange.attrs['RangeStart'] ?? 0);
-        const mEnd = Number(midRange.attrs['RangeEnd'] ?? mStart + 255);
-        const midNum = (mStart >> 8) & 0x07;
-        groupRanges.push({
-          id: midRange.attrs['Id'] || `GR-MID-${mainNum}-${midNum}`,
-          level: 'middle',
-          start: mStart,
-          end: mEnd,
-          mainNumber: mainNum,
-          middleNumber: midNum,
-          name: midRange.attrs['Name'] || `Mittelgruppe ${mainNum}/${midNum}`,
-        });
-
-        for (const gaNode of midRange.children.filter((c) => c.tag === 'GroupAddress')) {
-          const rawAddr = Number(gaNode.attrs['Address'] ?? 0);
-          const decoded = uint16ToGroupAddress(rawAddr);
-          groupAddresses.push({
-            id: gaNode.attrs['Id'] || `GA-${decoded.address}`,
-            main: decoded.main,
-            middle: decoded.middle,
-            sub: decoded.sub,
-            address: decoded.address,
-            name: gaNode.attrs['Name'] || `GA ${decoded.address}`,
-            dpt: normalizeDptFromEts(gaNode.attrs['DatapointType']),
-            description: gaNode.attrs['Description'] || '',
-            central: gaNode.attrs['Central'] === 'true',
-            unfiltered: gaNode.attrs['Unfiltered'] === 'true',
-          });
-        }
-      }
-
-      // Also handle direct GroupAddresses inside MainRange (TwoLevel or flat)
-      for (const gaNode of mainRange.children.filter((c) => c.tag === 'GroupAddress')) {
-        const rawAddr = Number(gaNode.attrs['Address'] ?? 0);
-        const decoded = uint16ToGroupAddress(rawAddr);
-        groupAddresses.push({
-          id: gaNode.attrs['Id'] || `GA-${decoded.address}`,
-          main: decoded.main,
-          middle: decoded.middle,
-          sub: decoded.sub,
-          address: decoded.address,
-          name: gaNode.attrs['Name'] || `GA ${decoded.address}`,
-          dpt: normalizeDptFromEts(gaNode.attrs['DatapointType']),
-          description: gaNode.attrs['Description'] || '',
-        });
-      }
+    // Direct GroupAddresses directly inside GroupAddresses or GroupRanges
+    for (const gaNode of findAll(gaContainer, 'GroupAddress')) {
+      pushGroupAddressNode(gaNode);
     }
   }
 
-  // Fallback if GroupAddresses are nested differently
+  // Fallback if GroupAddresses are nested outside <GroupAddresses>
   if (groupAddresses.length === 0) {
     for (const gaNode of findAll(zeroDoc, 'GroupAddress')) {
-      const rawAddr = Number(gaNode.attrs['Address'] ?? 0);
-      const decoded = uint16ToGroupAddress(rawAddr);
-      groupAddresses.push({
-        id: gaNode.attrs['Id'] || `GA-${decoded.address}`,
-        main: decoded.main,
-        middle: decoded.middle,
-        sub: decoded.sub,
-        address: decoded.address,
-        name: gaNode.attrs['Name'] || `GA ${decoded.address}`,
-        dpt: normalizeDptFromEts(gaNode.attrs['DatapointType']),
-        description: gaNode.attrs['Description'] || '',
-      });
+      pushGroupAddressNode(gaNode);
     }
   }
+
+  // Build GA lookup map resolving full IDs (P-05C3-0_GA-12), short ETS Links tokens (GA-12), and addresses ("1/0/1")
+  const gaById = new Map<string, GroupAddress>();
+  const gaIdLookup = new Map<string, string>();
+  for (const ga of groupAddresses) {
+    gaById.set(ga.id, ga);
+    gaIdLookup.set(ga.id, ga.id);
+  }
+  for (const ga of groupAddresses) {
+    const strippedProjectPrefix = ga.id.replace(/^P-[^_]+_/, '');
+    if (strippedProjectPrefix !== ga.id && !gaIdLookup.has(strippedProjectPrefix)) {
+      gaIdLookup.set(strippedProjectPrefix, ga.id);
+    }
+    const lastSegment = ga.id.split('_').pop();
+    if (lastSegment && !gaIdLookup.has(lastSegment)) {
+      gaIdLookup.set(lastSegment, ga.id);
+    }
+    if (!gaIdLookup.has(ga.address)) {
+      gaIdLookup.set(ga.address, ga.id);
+    }
+  }
+  const resolveGaRef = (rawToken: string): string => {
+    const trimmed = rawToken.trim();
+    if (!trimmed) return '';
+    return gaIdLookup.get(trimmed) ?? gaIdLookup.get(trimmed.split('_').pop() ?? '') ?? trimmed;
+  };
 
   // 2. Parse Locations / Spaces (Gebäudestruktur)
   const spaces: BuildingSpace[] = [];
@@ -437,6 +491,49 @@ export function parseEtsXmlStrings(
     walkSpace(locationsNode, null);
   }
 
+  // 2.5 Index bundled manufacturer/catalog XMLs inside the .knxproj archive (M-XXXX/*.xml)
+  const productInfoById = new Map<string, { name?: string; orderNumber?: string; description?: string }>();
+  const coBaseById = new Map<string, Record<string, string>>();
+  const coRefById = new Map<string, Record<string, string>>();
+  const paramBaseById = new Map<string, Record<string, string>>();
+  const paramRefById = new Map<string, Record<string, string>>();
+  const bundledMfgNames = new Map<string, string>();
+
+  const walkMfgNode = (node: XmlNode) => {
+    const id = node.attrs['Id'];
+    if (node.tag === 'Manufacturer' && id && node.attrs['Name']) {
+      bundledMfgNames.set(id, node.attrs['Name']);
+    } else if (node.tag === 'Product' && id) {
+      productInfoById.set(id, {
+        name: node.attrs['Text'] || node.attrs['Name'],
+        orderNumber: node.attrs['OrderNumber'],
+        description: node.attrs['VisibleDescription'],
+      });
+    } else if (node.tag === 'ComObject' && id) {
+      coBaseById.set(id, node.attrs);
+    } else if (node.tag === 'ComObjectRef' && id) {
+      coRefById.set(id, node.attrs);
+    } else if (node.tag === 'Parameter' && id) {
+      paramBaseById.set(id, node.attrs);
+    } else if (node.tag === 'ParameterRef' && id) {
+      paramRefById.set(id, node.attrs);
+    }
+    for (const ch of node.children) {
+      walkMfgNode(ch);
+    }
+  };
+
+  for (const path of fileNames) {
+    if (path === zeroXmlPath || path === projectXmlPath) continue;
+    if (/(^|\/)(M-[^/]+\/|knx_master\.xml$|Hardware\.xml$)/i.test(path)) {
+      try {
+        walkMfgNode(parseXmlString(xmlFiles[path]));
+      } catch {
+        // Ignore non-critical supplemental XML parse failures
+      }
+    }
+  }
+
   // 3. Parse Topology (Areas, Lines, DeviceInstances)
   const areas: KnxArea[] = [];
   const lines: KnxLine[] = [];
@@ -476,28 +573,50 @@ export function parseEtsXmlStrings(
           const devId = devNode.attrs['Id'] || `D-${devices.length + 1}`;
           const devAddr = Number(devNode.attrs['Address'] ?? devices.length + 1);
           const productRef = devNode.attrs['ProductRefId'] ?? '';
-          const manufacturerCode = productRef.match(/^(M-[0-9A-Fa-f]+)/)?.[1];
+          const hwRef = devNode.attrs['Hardware2ProgramRefId'] ?? '';
+          const manufacturerCode =
+            productRef.match(/^(M-[0-9A-Fa-f]+)/)?.[1] ??
+            hwRef.match(/^(M-[0-9A-Fa-f]+)/)?.[1];
           const manufacturerMap: Record<string, string> = {
             'M-0001': 'Siemens',
             'M-0002': 'ABB',
-            'M-0004': 'Jung',
+            'M-0004': 'Albrecht Jung',
+            'M-0007': 'Busch-Jaeger',
             'M-0008': 'Gira',
-            'M-0083': 'MDT technologies',
-            'M-007C': 'Weinzierl',
+            'M-0009': 'Berker',
+            'M-000A': 'Hager',
+            'M-000C': 'Merten',
+            'M-0024': 'Schneider Electric',
+            'M-0048': 'Theben',
+            'M-0064': 'Elsner Elektronik',
+            'M-006B': 'Zennio',
             'M-006C': 'Hager',
+            'M-007C': 'Enertex Bayern',
+            'M-0083': 'MDT technologies',
+            'M-00C5': 'Weinzierl',
             'M-00C8': 'Zennio',
+            'M-00FA': 'OpenKNX',
           };
+          const bundledProduct = productInfoById.get(productRef);
 
           const comObjects: ComObject[] = [];
           const coRefNodes = findAll(devNode, 'ComObjectInstanceRef');
           coRefNodes.forEach((coNode, idx) => {
+            const coRefId = coNode.attrs['RefId'] ?? '';
+            const coRefDef = coRefId ? coRefById.get(coRefId) : undefined;
+            const coBaseId = coRefDef?.['RefId'] ?? coRefId.replace(/_R-[^_]+$/, '');
+            const coBaseDef = coBaseId ? coBaseById.get(coBaseId) : undefined;
+
             const linksAttr = coNode.attrs['Links'] ?? '';
             const gaIds: string[] = [];
 
             if (linksAttr.trim()) {
-              for (const token of linksAttr.trim().split(/\s+/)) {
-                gaIds.push(token);
-                linksImported += 1;
+              for (const rawToken of linksAttr.trim().split(/\s+/)) {
+                const resolvedId = resolveGaRef(rawToken);
+                if (resolvedId && !gaIds.includes(resolvedId)) {
+                  gaIds.push(resolvedId);
+                  linksImported += 1;
+                }
               }
             }
 
@@ -508,37 +627,79 @@ export function parseEtsXmlStrings(
               for (const sendNode of connectors.children.filter((c) => c.tag === 'Send')) {
                 const gaRef = sendNode.attrs['GroupAddressRefId'];
                 if (gaRef) {
-                  if (!gaIds.includes(gaRef)) {
-                    gaIds.push(gaRef);
+                  const resolvedId = resolveGaRef(gaRef);
+                  if (resolvedId && !gaIds.includes(resolvedId)) {
+                    gaIds.push(resolvedId);
                     linksImported += 1;
                   }
-                  sendingId = gaRef;
+                  if (resolvedId) sendingId = resolvedId;
                 }
               }
               for (const recvNode of connectors.children.filter((c) => c.tag === 'Receive')) {
                 const gaRef = recvNode.attrs['GroupAddressRefId'];
-                if (gaRef && !gaIds.includes(gaRef)) {
-                  gaIds.push(gaRef);
-                  linksImported += 1;
+                if (gaRef) {
+                  const resolvedId = resolveGaRef(gaRef);
+                  if (resolvedId && !gaIds.includes(resolvedId)) {
+                    gaIds.push(resolvedId);
+                    linksImported += 1;
+                  }
                 }
               }
             }
 
-            const dpt = normalizeDptFromEts(coNode.attrs['DatapointType']);
+            const firstLinkedGa = gaIds.length > 0 ? gaById.get(gaIds[0]) : undefined;
+            const rawDpt =
+              coNode.attrs['DatapointType'] ||
+              coRefDef?.['DatapointType'] ||
+              coBaseDef?.['DatapointType'];
+            const dpt = rawDpt ? normalizeDptFromEts(rawDpt) : firstLinkedGa?.dpt ?? '1.001';
+            const rawObjSize =
+              coNode.attrs['ObjectSize'] ||
+              coRefDef?.['ObjectSize'] ||
+              coBaseDef?.['ObjectSize'];
+            const refNumMatch = coRefId.match(/(?:^|_)O-(\d+)(?:_|$)/);
+            const parsedNumber =
+              coNode.attrs['Number'] !== undefined
+                ? Number(coNode.attrs['Number'])
+                : coBaseDef?.['Number'] !== undefined
+                ? Number(coBaseDef['Number'])
+                : refNumMatch
+                ? Number(refNumMatch[1])
+                : idx;
+
+            const flagAttr = (attrName: string): string | undefined =>
+              coNode.attrs[attrName] ?? coRefDef?.[attrName] ?? coBaseDef?.[attrName];
+
+            const coNumber = Number.isFinite(parsedNumber) ? parsedNumber : idx;
+            const resolvedCoName =
+              coNode.attrs['Text'] ||
+              coNode.attrs['Name'] ||
+              coRefDef?.['Text'] ||
+              coRefDef?.['Name'] ||
+              coBaseDef?.['Text'] ||
+              coBaseDef?.['Name'] ||
+              firstLinkedGa?.name ||
+              `KO ${coNumber}`;
+            const resolvedFnText =
+              coNode.attrs['FunctionText'] ||
+              coRefDef?.['FunctionText'] ||
+              coBaseDef?.['FunctionText'] ||
+              'Kommunikationsobjekt';
+
             comObjects.push({
               id: coNode.attrs['Id'] || `${devId}-CO-${idx + 1}`,
-              number: Number(coNode.attrs['Number'] ?? idx),
-              name: coNode.attrs['Text'] || coNode.attrs['Name'] || `KO ${idx}`,
-              functionText: coNode.attrs['FunctionText'] || 'Kommunikationsobjekt',
-              objectSize: dpt === '1.001' || dpt === '1.008' ? '1 Bit' : dpt.startsWith('9.') ? '2 Byte' : '1 Byte',
+              number: coNumber,
+              name: resolvedCoName,
+              functionText: resolvedFnText,
+              objectSize: normalizeEtsObjectSize(rawObjSize, dpt),
               dpt,
               flags: {
-                C: coNode.attrs['CommunicationFlag'] !== 'Disabled',
-                R: coNode.attrs['ReadFlag'] === 'Enabled',
-                W: coNode.attrs['WriteFlag'] !== 'Disabled',
-                T: coNode.attrs['TransmitFlag'] === 'Enabled',
-                U: coNode.attrs['UpdateFlag'] === 'Enabled',
-                I: coNode.attrs['ReadOnInitFlag'] === 'Enabled',
+                C: flagAttr('CommunicationFlag') !== 'Disabled',
+                R: flagAttr('ReadFlag') === 'Enabled',
+                W: flagAttr('WriteFlag') !== 'Disabled',
+                T: flagAttr('TransmitFlag') === 'Enabled',
+                U: flagAttr('UpdateFlag') === 'Enabled',
+                I: flagAttr('ReadOnInitFlag') === 'Enabled',
               },
               groupAddressIds: gaIds,
               sendingGroupAddressId: sendingId ?? gaIds[0],
@@ -546,23 +707,48 @@ export function parseEtsXmlStrings(
           });
 
           const paramNodes = findAll(devNode, 'ParameterInstanceRef');
-          const parameters = paramNodes.map((p, idx) => ({
-            id: p.attrs['Id'] || `${devId}-P-${idx}`,
-            name: p.attrs['RefId'] || `Param_${idx}`,
-            label: p.attrs['Name'] || p.attrs['RefId'] || `Parameter ${idx + 1}`,
-            type: 'text' as const,
-            value: p.attrs['Value'] ?? '',
-          }));
+          const parameters = paramNodes.map((p, idx) => {
+            const refId = p.attrs['RefId'] ?? '';
+            const pRef = refId ? paramRefById.get(refId) : undefined;
+            const pBase = pRef?.['RefId'] ? paramBaseById.get(pRef['RefId']) : undefined;
+            return {
+              id: p.attrs['Id'] || `${devId}-P-${idx}`,
+              name: pRef?.['Name'] || pBase?.['Name'] || refId || `Param_${idx}`,
+              label:
+                p.attrs['Name'] ||
+                pRef?.['Text'] ||
+                pBase?.['Text'] ||
+                pRef?.['Name'] ||
+                pBase?.['Name'] ||
+                refId ||
+                `Parameter ${idx + 1}`,
+              type: 'text' as const,
+              value: p.attrs['Value'] ?? pRef?.['Value'] ?? pBase?.['Value'] ?? '',
+            };
+          });
 
           devices.push({
             id: devId,
-            name: devNode.attrs['Name'] || `KNX Gerät ${areaAddr}.${lineAddr}.${devAddr}`,
+            name:
+              devNode.attrs['Name'] ||
+              bundledProduct?.name ||
+              `KNX Gerät ${areaAddr}.${lineAddr}.${devAddr}`,
             manufacturer:
-              (manufacturerCode && manufacturerMap[manufacturerCode]) ||
+              (manufacturerCode &&
+                (bundledMfgNames.get(manufacturerCode) || manufacturerMap[manufacturerCode])) ||
               devNode.attrs['Manufacturer'] ||
+              manufacturerCode ||
               'KNX Standard',
-            orderNumber: devNode.attrs['OrderNumber'] || productRef.split('_').pop() || 'ETS-DEV',
-            description: devNode.attrs['Description'] || devNode.attrs['Comment'] || '',
+            orderNumber:
+              devNode.attrs['OrderNumber'] ||
+              bundledProduct?.orderNumber ||
+              productRef.split('_').pop() ||
+              'ETS-DEV',
+            description:
+              devNode.attrs['Description'] ||
+              devNode.attrs['Comment'] ||
+              bundledProduct?.description ||
+              '',
             areaAddress: areaAddr,
             lineAddress: lineAddr,
             deviceAddress: devAddr,

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   FlaskConical,
   GitBranch,
   Globe,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
@@ -18,6 +19,8 @@ import {
   X,
 } from 'lucide-react';
 import { KNX_CATALOG } from '../utils/starterData';
+import { formatPhysicalAddress } from '../utils/knxDpt';
+import { isGenericDeviceName } from '../utils/parameterConditions';
 import { CatalogItem, KnxProject } from '../types/knx';
 import {
   createSampleMdtKnxprodBytes,
@@ -41,27 +44,38 @@ interface CatalogModalProps {
   isOpen: boolean;
   project: KnxProject;
   defaultRoomId?: string;
+  defaultTargetDeviceId?: string | null;
   customCatalog: CatalogItem[];
   onImportCatalogItems: (items: CatalogItem[], sourceLabel?: string) => void;
   onDeleteCatalogItem: (itemId: string) => void;
   onClose: () => void;
   onAddDevice: (item: CatalogItem, areaAddr: number, lineAddr: number, roomId?: string) => void;
+  onBindDevice?: (
+    deviceId: string,
+    item: CatalogItem,
+    opts?: { replaceName?: boolean }
+  ) => void;
 }
 
 export const CatalogModal: React.FC<CatalogModalProps> = ({
   isOpen,
   project,
   defaultRoomId,
+  defaultTargetDeviceId,
   customCatalog,
   onImportCatalogItems,
   onDeleteCatalogItem,
   onClose,
   onAddDevice,
+  onBindDevice,
 }) => {
   const [selectedLineId, setSelectedLineId] = useState<string>(
     project.lines.find((l) => l.address > 0)?.id ?? project.lines[0]?.id ?? ''
   );
   const [roomId, setRoomId] = useState<string>(defaultRoomId ?? '');
+  const [targetMode, setTargetMode] = useState<'new' | 'bind'>('new');
+  const [targetDeviceId, setTargetDeviceId] = useState<string>('');
+  const [replaceBoundName, setReplaceBoundName] = useState<boolean>(false);
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [isLoadingFile, setIsLoadingFile] = useState(false);
@@ -80,13 +94,37 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
 
+  const sortedProjectDevices = useMemo(
+    () =>
+      [...project.devices].sort(
+        (a, b) =>
+          a.areaAddress - b.areaAddress ||
+          a.lineAddress - b.lineAddress ||
+          a.deviceAddress - b.deviceAddress
+      ),
+    [project.devices]
+  );
+
   useEffect(() => {
     if (isOpen) {
       setRoomId(defaultRoomId ?? '');
       setImportError(null);
       setImportSuccess(null);
+      if (defaultTargetDeviceId && onBindDevice) {
+        const matched = project.devices.find((d) => d.id === defaultTargetDeviceId);
+        if (matched) {
+          setTargetMode('bind');
+          setTargetDeviceId(matched.id);
+          setReplaceBoundName(isGenericDeviceName(matched));
+          return;
+        }
+      }
+      setTargetMode('new');
+      const firstDev = sortedProjectDevices[0];
+      setTargetDeviceId(firstDev?.id ?? '');
+      setReplaceBoundName(firstDev ? isGenericDeviceName(firstDev) : false);
     }
-  }, [isOpen, defaultRoomId]);
+  }, [isOpen, defaultRoomId, defaultTargetDeviceId]);
 
   const loadGithubRepos = async () => {
     setIsLoadingGithub(true);
@@ -609,59 +647,153 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
           )}
         </div>
 
-        {/* Target Line, Room & Search */}
-        <div className="px-5 py-3 bg-slate-50 dark:bg-slate-950/40 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label htmlFor="cat-line-select" className="block text-[11px] font-medium text-slate-500 mb-1">
-              Ziel-Buslinie
-            </label>
-            <select
-              id="cat-line-select"
-              value={selectedLineId}
-              onChange={(e) => setSelectedLineId(e.target.value)}
-              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
-            >
-              {project.lines.map((l) => {
-                const ar = project.areas.find((a) => a.id === l.areaId);
-                return (
-                  <option key={l.id} value={l.id}>
-                    {ar?.address ?? 1}.{l.address} · {l.name}
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="cat-room-select" className="block text-[11px] font-medium text-slate-500 mb-1">
-              Ziel-Raum / Verteiler
-            </label>
-            <select
-              id="cat-room-select"
-              value={roomId}
-              onChange={(e) => setRoomId(e.target.value)}
-              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
-            >
-              <option value="">Ohne Raumzuweisung</option>
-              {rooms.map((rm) => (
-                <option key={rm.id} value={rm.id}>
-                  {rm.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="cat-search-input" className="block text-[11px] font-medium text-slate-500 mb-1">
-              Katalog durchsuchen
-            </label>
-            <input
-              id="cat-search-input"
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Hersteller, Artikel, Bestellnr..."
-              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
-            />
-          </div>
+        {/* Target Mode (New Device vs Bind Existing Device), Line/Device & Search */}
+        <div className="px-5 py-3 bg-slate-50 dark:bg-slate-950/40 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+          {onBindDevice && sortedProjectDevices.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                <button
+                  type="button"
+                  aria-pressed={targetMode === 'new'}
+                  onClick={() => setTargetMode('new')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                    targetMode === 'new'
+                      ? 'bg-sky-700 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  + Neues Gerät in Linie anlegen
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={targetMode === 'bind'}
+                  onClick={() => {
+                    setTargetMode('bind');
+                    if (!targetDeviceId && sortedProjectDevices[0]) {
+                      setTargetDeviceId(sortedProjectDevices[0].id);
+                      setReplaceBoundName(isGenericDeviceName(sortedProjectDevices[0]));
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                    targetMode === 'bind'
+                      ? 'bg-sky-700 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  Bestehendem Gerät zuweisen
+                </button>
+              </div>
+              {targetMode === 'bind' && (
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={replaceBoundName}
+                    onChange={(e) => setReplaceBoundName(e.target.checked)}
+                    className="rounded border-slate-300 text-sky-700 focus:ring-sky-600"
+                  />
+                  <span>Gerätenamen übernehmen</span>
+                </label>
+              )}
+            </div>
+          )}
+
+          {targetMode === 'bind' && onBindDevice && sortedProjectDevices.length > 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="cat-target-device-select" className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Ziel-Gerät in Topologie (PA &amp; GA-Links bleiben erhalten)
+                </label>
+                <select
+                  id="cat-target-device-select"
+                  value={targetDeviceId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setTargetDeviceId(nextId);
+                    const matched = project.devices.find((d) => d.id === nextId);
+                    if (matched) setReplaceBoundName(isGenericDeviceName(matched));
+                  }}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                >
+                  {sortedProjectDevices.map((d) => {
+                    const pa = formatPhysicalAddress(d.areaAddress, d.lineAddress, d.deviceAddress);
+                    return (
+                      <option key={d.id} value={d.id}>
+                        {pa} · {d.name} ({d.parameters.length} Param · {d.comObjects.length} KOs)
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="cat-search-input" className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Katalog durchsuchen
+                </label>
+                <input
+                  id="cat-search-input"
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Hersteller, Artikel, Bestellnr..."
+                  className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label htmlFor="cat-line-select" className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Ziel-Buslinie
+                </label>
+                <select
+                  id="cat-line-select"
+                  value={selectedLineId}
+                  onChange={(e) => setSelectedLineId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                >
+                  {project.lines.map((l) => {
+                    const ar = project.areas.find((a) => a.id === l.areaId);
+                    return (
+                      <option key={l.id} value={l.id}>
+                        {ar?.address ?? 1}.{l.address} · {l.name}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="cat-room-select" className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Ziel-Raum / Verteiler
+                </label>
+                <select
+                  id="cat-room-select"
+                  value={roomId}
+                  onChange={(e) => setRoomId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                >
+                  <option value="">Ohne Raumzuweisung</option>
+                  {rooms.map((rm) => (
+                    <option key={rm.id} value={rm.id}>
+                      {rm.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="cat-search-input" className="block text-[11px] font-medium text-slate-500 mb-1">
+                  Katalog durchsuchen
+                </label>
+                <input
+                  id="cat-search-input"
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Hersteller, Artikel, Bestellnr..."
+                  className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Category Filter */}
@@ -734,22 +866,46 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
                         <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onAddDevice(
-                          item,
-                          selectedArea?.address ?? 1,
-                          selectedLine?.address ?? 1,
-                          roomId || undefined
-                        );
-                        onClose();
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md whitespace-nowrap"
-                    >
-                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                      Einfügen
-                    </button>
+                    {targetMode === 'bind' && onBindDevice && targetDeviceId ? (() => {
+                      const boundDev = project.devices.find((d) => d.id === targetDeviceId);
+                      const boundPa = boundDev
+                        ? formatPhysicalAddress(
+                            boundDev.areaAddress,
+                            boundDev.lineAddress,
+                            boundDev.deviceAddress
+                          )
+                        : 'Gerät';
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onBindDevice(targetDeviceId, item, { replaceName: replaceBoundName });
+                            onClose();
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md whitespace-nowrap"
+                        >
+                          <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          Mit PA {boundPa} verknüpfen
+                        </button>
+                      );
+                    })() : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAddDevice(
+                            item,
+                            selectedArea?.address ?? 1,
+                            selectedLine?.address ?? 1,
+                            roomId || undefined
+                          );
+                          onClose();
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        Einfügen
+                      </button>
+                    )}
                   </div>
                 </div>
               );

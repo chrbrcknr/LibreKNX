@@ -463,24 +463,39 @@ def _format_device_descriptor(desc_resp: Any) -> str:
     return str(val)
 
 
-async def _read_ha_device_info(xknx: Any, target_pa: str) -> dict[str, Any]:
+async def _read_ha_device_info(
+    xknx: Any,
+    target_pa: str,
+    probe_timeout: float | None = None,
+    prop_timeout: float | None = None,
+) -> dict[str, Any]:
     from xknx.telegram import IndividualAddress, apci  # type: ignore[import-not-found]
 
     addr = IndividualAddress(target_pa)
     async with xknx.management.connection(address=addr) as p2p:
-        desc_resp = await _p2p_request(
+        desc_coro = _p2p_request(
             p2p,
             apci.DeviceDescriptorRead(descriptor=0),
             apci.DeviceDescriptorResponse,
+        )
+        desc_resp = (
+            await asyncio.wait_for(desc_coro, timeout=probe_timeout)
+            if probe_timeout is not None
+            else await desc_coro
         )
         mask_hex = _format_device_descriptor(desc_resp)
         mfg_id = None
         serial_hex = None
         try:
-            mfg_resp = await _p2p_request(
+            mfg_coro = _p2p_request(
                 p2p,
                 apci.PropertyValueRead(object_index=0, property_id=12, count=1, start_index=1),
                 apci.PropertyValueResponse,
+            )
+            mfg_resp = (
+                await asyncio.wait_for(mfg_coro, timeout=prop_timeout)
+                if prop_timeout is not None
+                else await mfg_coro
             )
             mfg_bytes = getattr(mfg_resp, "data", b"") or b""
             if getattr(mfg_resp, "count", 0) > 0 and isinstance(mfg_bytes, (bytes, bytearray)) and len(mfg_bytes) >= 2:
@@ -488,10 +503,15 @@ async def _read_ha_device_info(xknx: Any, target_pa: str) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
         try:
-            ser_resp = await _p2p_request(
+            ser_coro = _p2p_request(
                 p2p,
                 apci.PropertyValueRead(object_index=0, property_id=11, count=1, start_index=1),
                 apci.PropertyValueResponse,
+            )
+            ser_resp = (
+                await asyncio.wait_for(ser_coro, timeout=prop_timeout)
+                if prop_timeout is not None
+                else await ser_coro
             )
             ser_bytes = getattr(ser_resp, "data", b"") or b""
             if getattr(ser_resp, "count", 0) > 0 and isinstance(ser_bytes, (bytes, bytearray)) and len(ser_bytes) > 0:
@@ -755,9 +775,19 @@ async def ws_scan_line(
     for dev in range(start_dev, end_dev + 1):
         pa = f"{area}.{line}.{dev}"
         try:
-            info = await asyncio.wait_for(_read_ha_device_info(xknx, pa), timeout=0.65)
+            info = await asyncio.wait_for(
+                _read_ha_device_info(xknx, pa, probe_timeout=1.8, prop_timeout=1.5),
+                timeout=5.5,
+            )
             if info.get("reachable"):
                 devices.append(info)
+        except (AttributeError, TypeError, NameError, ImportError, SyntaxError) as fatal_err:
+            connection.send_error(
+                msg["id"],
+                "scan_failed",
+                f"Interner xknx-Fehler beim Bus-Scan ({pa}): {fatal_err}",
+            )
+            return
         except Exception:  # noqa: BLE001
             continue
 

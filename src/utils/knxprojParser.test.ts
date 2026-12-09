@@ -98,3 +98,95 @@ test('checkDptCompatibility allows exact DPT matches and blocks mismatched sizes
   assert.equal(subtypeMismatch5.compatible, false);
   assert.match(subtypeMismatch5.reason ?? '', /5\.001.*5\.010/);
 });
+
+test('Parser resolves ETS short GA-IDs in Links (GA-12 -> P-05C3-0_GA-12), RefId CO numbers, and bundled M-*.xml definitions', async () => {
+  const zip = new JSZip();
+  zip.file(
+    'P-05C3/project.xml',
+    `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/21">
+  <Project Id="P-05C3">
+    <ProjectInformation Name="Echtes ETS Projekt" Code="ETS-5" GroupAddressStyle="ThreeLevel" />
+  </Project>
+</KNX>`
+  );
+  zip.file(
+    'P-05C3/0.xml',
+    `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/21">
+  <Project Id="P-05C3">
+    <Installations>
+      <Installation Name="Hauptinstallation">
+        <Topology>
+          <Area Id="P-05C3-0_A-1" Address="1" Name="Bereich 1">
+            <Line Id="P-05C3-0_L-1" Address="1" Name="Linie 1.1" MediumTypeRefId="MT-0">
+              <DeviceInstance Id="P-05C3-0_DI-4" Address="4" ProductRefId="M-0083_H-BE.2DGT2-1_P-BE.2DGT2TW.2E01">
+                <ComObjectInstanceRefs>
+                  <ComObjectInstanceRef RefId="M-0083_A-0021-10-4D32_O-12_R-1201" Links="GA-12 GA-15" />
+                </ComObjectInstanceRefs>
+              </DeviceInstance>
+            </Line>
+          </Area>
+        </Topology>
+        <GroupAddresses>
+          <GroupRanges>
+            <GroupRange Id="P-05C3-0_GR-1" RangeStart="2048" RangeEnd="4095" Name="Beleuchtung">
+              <GroupRange Id="P-05C3-0_GR-2" RangeStart="2048" RangeEnd="2303" Name="Schalten">
+                <GroupAddress Id="P-05C3-0_GA-12" Address="2049" Name="Flur Deckenlicht" DatapointType="DPST-1-1" />
+                <GroupAddress Id="P-05C3-0_GA-15" Address="2050" Name="Flur Deckenlicht Status" DatapointType="DPST-1-11" />
+              </GroupRange>
+            </GroupRange>
+          </GroupRanges>
+        </GroupAddresses>
+      </Installation>
+    </Installations>
+  </Project>
+</KNX>`
+  );
+  zip.file(
+    'M-0083/M-0083_A-0021-10-4D32.xml',
+    `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/21">
+  <ManufacturerData>
+    <Manufacturer RefId="M-0083">
+      <ApplicationPrograms>
+        <ApplicationProgram Id="M-0083_A-0021-10-4D32">
+          <Static>
+            <ComObjectTable>
+              <ComObject Id="M-0083_A-0021-10-4D32_O-12" Number="12" Name="Taste1_Schalten" Text="Taste 1: Schalten" FunctionText="Schalten Ein/Aus" ObjectSize="1 Bit" DatapointType="DPST-1-1" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Enabled" />
+            </ComObjectTable>
+            <ComObjectRefs>
+              <ComObjectRef Id="M-0083_A-0021-10-4D32_O-12_R-1201" RefId="M-0083_A-0021-10-4D32_O-12" />
+            </ComObjectRefs>
+          </Static>
+        </ApplicationProgram>
+      </ApplicationPrograms>
+      <Hardware>
+        <Hardware>
+          <Products>
+            <Product Id="M-0083_H-BE.2DGT2-1_P-BE.2DGT2TW.2E01" Text="Glastaster II Smart" OrderNumber="BE-GT2TW.01" />
+          </Products>
+        </Hardware>
+      </Hardware>
+    </Manufacturer>
+  </ManufacturerData>
+</KNX>`
+  );
+
+  const bytes = await zip.generateAsync({ type: 'uint8array' });
+  const { project, diagnostics } = await parseKnxprojBuffer(bytes, 'real-ets.knxproj');
+
+  assert.equal(diagnostics.groupAddressesImported, 2);
+  assert.equal(diagnostics.linksImported, 2);
+  assert.equal(project.devices.length, 1);
+
+  const dev = project.devices[0];
+  assert.equal(dev.name, 'Glastaster II Smart');
+  assert.equal(dev.orderNumber, 'BE-GT2TW.01');
+  assert.equal(dev.manufacturer, 'MDT technologies');
+  assert.equal(dev.comObjects.length, 1);
+  assert.equal(dev.comObjects[0].number, 12);
+  assert.equal(dev.comObjects[0].name, 'Taste 1: Schalten');
+  assert.deepEqual(dev.comObjects[0].groupAddressIds, ['P-05C3-0_GA-12', 'P-05C3-0_GA-15']);
+  assert.equal(dev.comObjects[0].sendingGroupAddressId, 'P-05C3-0_GA-12');
+});

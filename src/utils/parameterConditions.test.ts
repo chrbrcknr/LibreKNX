@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CatalogItem } from '../types/knx';
+import { CatalogItem, KnxDevice } from '../types/knx';
 import {
+  applyCatalogProductToDevice,
   buildClusterParameterTree,
   describeConditions,
   evaluateEtsWhenTest,
@@ -9,6 +10,7 @@ import {
   getVisibleComObjects,
   getVisibleParameters,
   instantiateCatalogDevice,
+  isGenericDeviceName,
 } from './parameterConditions';
 import { ComObject, DeviceParameter } from '../types/knx';
 
@@ -275,5 +277,128 @@ test('findFunctionSuggestions discovers inactive button modes like Rollladen and
 
   const kelvinSuggs = findFunctionSuggestions(params, cos, 'Farbtemperatur');
   assert.ok(kelvinSuggs.some((s) => s.title === 'Tunable White Farbtemperatur (K)' && s.steps[0].targetValue === '3'));
+});
+
+test('applyCatalogProductToDevice binds .knxprod parameters & KOs onto an existing topology device while preserving PA, room, custom name, and GA links', () => {
+  const busScannedDevice: KnxDevice = {
+    id: 'D-SCAN-1-1-4',
+    name: 'MDT technologies (1.1.4)',
+    manufacturer: 'MDT technologies',
+    orderNumber: 'MV-0705',
+    description: 'Maske 0705',
+    areaAddress: 1,
+    lineAddress: 1,
+    deviceAddress: 4,
+    medium: 'TP',
+    roomId: 'SP-FLUR',
+    lastModified: '2026-12-09',
+    programming: { Adr: true, Prg: true, Par: true, Grp: true, Cfg: true },
+    parameters: [],
+    comObjects: [
+      {
+        id: 'CO-OLD-0',
+        number: 0,
+        name: 'KO 0',
+        functionText: 'Wiederhergestellt',
+        objectSize: '1 Bit',
+        dpt: '1.001',
+        flags: { C: true, R: false, W: false, T: true, U: false, I: false },
+        groupAddressIds: ['GA-1-0-1'],
+        sendingGroupAddressId: 'GA-1-0-1',
+      },
+      {
+        id: 'CO-OLD-99',
+        number: 99,
+        name: 'KO 99 (Extra)',
+        functionText: 'Zusatzobjekt',
+        objectSize: '1 Bit',
+        dpt: '1.001',
+        flags: { C: true, R: false, W: true, T: false, U: false, I: false },
+        groupAddressIds: ['GA-9-0-1'],
+      },
+    ],
+  };
+
+  assert.equal(isGenericDeviceName(busScannedDevice), true);
+
+  const knxprodCatalogItem: CatalogItem = {
+    id: 'CAT-MDT-GT2',
+    manufacturer: 'MDT technologies',
+    name: 'BE-GT2TW.01 Glastaster II Smart',
+    orderNumber: 'BE-GT2TW.01',
+    category: 'Tastsensor',
+    medium: 'TP',
+    description: 'MDT Glastaster II Smart mit Temperatursensor',
+    defaultParameters: [
+      {
+        id: 'PR-1',
+        name: 'Taste1_Funktion',
+        label: 'Taste 1: Funktion',
+        type: 'select',
+        value: '1',
+        defaultValue: '0',
+        section: 'Tasten',
+        options: [
+          { value: '0', label: 'nicht aktiv' },
+          { value: '1', label: 'Schalten' },
+        ],
+      },
+      {
+        id: 'PR-2',
+        name: 'Taste1_Schaltbefehl',
+        label: 'Taste 1: Schaltbefehl',
+        type: 'select',
+        value: '1',
+        section: 'Tasten',
+        options: [
+          { value: '1', label: 'Ein' },
+          { value: '2', label: 'Umschalten' },
+        ],
+        visibleWhen: [{ paramId: 'PR-1', test: '1' }],
+      },
+    ],
+    defaultComObjects: [
+      {
+        number: 0,
+        name: 'Taste 1: Schalten',
+        functionText: 'Ein/Aus',
+        objectSize: '1 Bit',
+        dpt: '1.001',
+        flags: { C: true, R: false, W: false, T: true, U: false, I: false },
+        visibleWhen: [{ paramId: 'PR-1', test: '1' }],
+      },
+    ],
+  };
+
+  const bound = applyCatalogProductToDevice(busScannedDevice, knxprodCatalogItem);
+  assert.equal(bound.id, 'D-SCAN-1-1-4');
+  assert.equal(bound.areaAddress, 1);
+  assert.equal(bound.lineAddress, 1);
+  assert.equal(bound.deviceAddress, 4);
+  assert.equal(bound.roomId, 'SP-FLUR');
+  // Generic bus-scan name gets upgraded to catalog product name automatically
+  assert.equal(bound.name, 'BE-GT2TW.01 Glastaster II Smart');
+  assert.equal(bound.orderNumber, 'BE-GT2TW.01');
+  assert.equal(bound.parameters.length, 2);
+  assert.equal(bound.parameters[1].visibleWhen?.[0].paramId, 'D-SCAN-1-1-4-P-0');
+  // GA link on CO #0 preserved + enriched with real label, unmatched linked CO #99 kept safe
+  assert.equal(bound.comObjects[0].name, 'Taste 1: Schalten');
+  assert.deepEqual(bound.comObjects[0].groupAddressIds, ['GA-1-0-1']);
+  assert.equal(bound.comObjects[0].sendingGroupAddressId, 'GA-1-0-1');
+  assert.equal(bound.comObjects.length, 2);
+  assert.deepEqual(bound.comObjects[1].groupAddressIds, ['GA-9-0-1']);
+
+  // Custom non-generic device name is preserved when replaceName is omitted
+  const namedDevice: KnxDevice = {
+    ...busScannedDevice,
+    name: 'Taster Flur EG Haustür',
+    parameters: [
+      { id: 'OLD-P1', name: 'Taste1_Funktion', label: 'Taste 1: Funktion', type: 'text', value: '0' },
+    ],
+  };
+  assert.equal(isGenericDeviceName(namedDevice), false);
+  const boundNamed = applyCatalogProductToDevice(namedDevice, knxprodCatalogItem);
+  assert.equal(boundNamed.name, 'Taster Flur EG Haustür');
+  assert.equal(boundNamed.parameters[0].value, '0');
 });
 

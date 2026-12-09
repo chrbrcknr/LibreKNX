@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   Plus,
   Radio,
   Search,
+  Square,
   X,
   XCircle,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import {
 } from '../utils/knxManufacturers';
 import {
   BusConnectionInfo,
+  BusScanProgress,
   RuntimeEnvironment,
   recoverBusLine,
   scanBusLine,
@@ -57,10 +59,13 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
   const [endDevice, setEndDevice] = useState<number>(31);
   const [recoveryMode, setRecoveryMode] = useState<boolean>(true);
   const [isScanning, setIsScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<BusScanProgress | null>(null);
+  const [scanAborted, setScanAborted] = useState(false);
   const [scanEntries, setScanEntries] = useState<KnxBusScanEntry[] | null>(null);
   const [progModePas, setProgModePas] = useState<string[] | null>(null);
   const [selectedPas, setSelectedPas] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
 
   const isBusLive =
     (runtimeEnv === 'home-assistant' || runtimeEnv === 'standalone-server') &&
@@ -74,23 +79,53 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
   if (!isOpen) return null;
 
   const rangeCount = endDevice - startDevice + 1;
-  const rangeInvalid = endDevice < startDevice || rangeCount < 1 || rangeCount > 64;
+  const rangeInvalid = endDevice < startDevice || rangeCount < 1 || rangeCount > 256;
+
+  const handleAbortScan = () => {
+    scanAbortRef.current?.abort();
+  };
 
   const handleStartLineScan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (rangeInvalid) {
-      setErrorMsg('Bitte einen gültigen Bereich mit maximal 64 Geräteadressen wählen.');
+      setErrorMsg('Bitte einen gültigen Adressbereich zwischen 0 und 255 wählen.');
       return;
     }
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
     setIsScanning(true);
+    setScanAborted(false);
+    setScanProgress({
+      scanned: 0,
+      total: rangeCount,
+      found: 0,
+      currentRange: `${area}.${line}.${startDevice}–${Math.min(endDevice, startDevice + 11)}`,
+    });
     setErrorMsg(null);
     try {
-      const opts = { area, line, startDevice, endDevice };
+      const opts = {
+        area,
+        line,
+        startDevice,
+        endDevice,
+        chunkSize: 12,
+        signal: controller.signal,
+        onProgress: (progress: BusScanProgress, devicesSoFar: KnxBusDeviceInfo[]) => {
+          setScanProgress(progress);
+          if (devicesSoFar.length > 0) {
+            const partialReconciled = devicesSoFar.map((info) =>
+              reconcileScannedBusDevice(info, project)
+            );
+            setScanEntries(partialReconciled);
+          }
+        },
+      };
       const rawDevices = recoveryMode
         ? await recoverBusLine(runtimeEnv, opts)
         : await scanBusLine(runtimeEnv, opts);
       const reconciled = rawDevices.map((info) => reconcileScannedBusDevice(info, project));
       setScanEntries(reconciled);
+      setScanAborted(controller.signal.aborted);
       const nextSelected: Record<string, boolean> = {};
       for (const entry of reconciled) {
         if (recoveryMode) {
@@ -101,8 +136,13 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
       }
       setSelectedPas(nextSelected);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Bus-Scan fehlgeschlagen.');
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        setScanAborted(true);
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Bus-Scan fehlgeschlagen.');
+      }
     } finally {
+      scanAbortRef.current = null;
       setIsScanning(false);
     }
   };
@@ -298,7 +338,7 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
               </div>
               <div>
                 <label htmlFor="scan-end-dev" className="block text-[11px] font-medium text-slate-500 mb-1">
-                  End-PA (max. 64)
+                  End-PA (0–255)
                 </label>
                 <input
                   id="scan-end-dev"
@@ -327,7 +367,7 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
                 </label>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                   Zielbereich: {area}.{line}.{startDevice} – {area}.{line}.{endDevice} (
-                  {Math.max(0, rangeCount)} Adressen)
+                  {Math.max(0, rangeCount)} Adressen · 12er-Blöcke)
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -340,20 +380,46 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
                   <Radio className="w-3.5 h-3.5 text-rose-600" aria-hidden="true" />
                   Programmier-LED prüfen
                 </button>
-                <button
-                  type="submit"
-                  disabled={!isBusLive || isScanning || rangeInvalid}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-md whitespace-nowrap"
-                >
-                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                  {isScanning
-                    ? 'Scanne Linie...'
-                    : recoveryMode
-                    ? 'Linie scannen & wiederherstellen'
-                    : 'Linie scannen'}
-                </button>
+                {isScanning ? (
+                  <button
+                    type="button"
+                    onClick={handleAbortScan}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-rose-700 hover:bg-rose-800 text-white rounded-md whitespace-nowrap"
+                  >
+                    <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                    Scan abbrechen
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!isBusLive || rangeInvalid}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-md whitespace-nowrap"
+                  >
+                    <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                    {recoveryMode ? 'Linie scannen & wiederherstellen' : 'Linie scannen'}
+                  </button>
+                )}
               </div>
             </div>
+
+            {isScanning && scanProgress && (
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+                  <span>Scanne Block {scanProgress.currentRange} …</span>
+                  <span>
+                    {scanProgress.scanned}/{scanProgress.total} Adressen · {scanProgress.found} gefunden
+                  </span>
+                </div>
+                <div className="h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-sky-600 transition-all duration-200"
+                    style={{
+                      width: `${Math.max(4, Math.round((scanProgress.scanned / Math.max(1, scanProgress.total)) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
           </form>
 
           {progModePas !== null && (
@@ -395,8 +461,19 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
               </div>
             </div>
           ) : reconciledEntries.length === 0 ? (
-            <div className="p-6 text-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/30 text-xs text-slate-500 dark:text-slate-400">
-              Im gescannten Bereich <span className="font-mono">{area}.{line}.{startDevice}–{endDevice}</span> hat kein Teilnehmer geantwortet.
+            <div className="p-6 text-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/30 text-xs text-slate-500 dark:text-slate-400 space-y-1.5">
+              <div>
+                {scanAborted ? 'Scan abgebrochen — bis zum Abbruch hat kein Teilnehmer geantwortet.' : (
+                  <>
+                    Im gescannten Bereich <span className="font-mono">{area}.{line}.{startDevice}–{endDevice}</span> hat kein Teilnehmer geantwortet.
+                  </>
+                )}
+              </div>
+              {runtimeEnv === 'home-assistant' && (
+                <div className="text-[11px] text-slate-400 dark:text-slate-500 max-w-xl mx-auto">
+                  Hinweis für Home Assistant: Prüfe, ob die aktuelle Integration <span className="font-mono">custom_components/libreknx_ha</span> installiert und Home Assistant danach neu gestartet wurde, und ob Bereich/Linie (z. B. <span className="font-mono">1.1</span>) zum KNX-Tunnel passt.
+                </div>
+              )}
             </div>
           ) : (
             <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">

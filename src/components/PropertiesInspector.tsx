@@ -1,7 +1,18 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, Link2, RotateCcw, Trash2, Unlink } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Link2,
+  PackageCheck,
+  RotateCcw,
+  Trash2,
+  Unlink,
+} from 'lucide-react';
 import {
   BuildingSpace,
+  CatalogItem,
   ComObjectFlags,
   DeviceParameter,
   GroupAddress,
@@ -23,7 +34,9 @@ import {
   describeConditions,
   getVisibleComObjects,
   getVisibleParameters,
+  isGenericDeviceName,
 } from '../utils/parameterConditions';
+import { KNX_CATALOG } from '../utils/starterData';
 import { UI_TEXT } from '../i18n/translations';
 import { ProjectVersionSnapshot } from '../utils/versionHistory';
 import { ParameterControl } from './ParameterControl';
@@ -35,6 +48,7 @@ interface PropertiesInspectorProps {
   projectHistory: ProjectVersionSnapshot[];
   groupAddresses: GroupAddress[];
   spaces: BuildingSpace[];
+  customCatalog?: CatalogItem[];
   language: Language;
   width?: number;
   onUpdateDevice: (updated: KnxDevice) => void;
@@ -48,6 +62,12 @@ interface PropertiesInspectorProps {
     flag: keyof ComObjectFlags
   ) => void;
   onOpenParametersPage?: () => void;
+  onBindCatalogProduct?: (
+    deviceId: string,
+    item: CatalogItem,
+    opts?: { replaceName?: boolean }
+  ) => void;
+  onOpenCatalogForDevice?: (deviceId: string) => void;
   onRevertVersion: (entry: ProjectVersionSnapshot) => void;
   onSaveSnapshot: (label?: string) => void;
   onClearHistory: () => void;
@@ -59,6 +79,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
   projectHistory,
   groupAddresses,
   spaces,
+  customCatalog = [],
   language,
   width = 348,
   onUpdateDevice,
@@ -68,6 +89,8 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
   onUnlinkGroupAddress,
   onToggleComFlag,
   onOpenParametersPage,
+  onBindCatalogProduct,
+  onOpenCatalogForDevice,
   onRevertVersion,
   onSaveSnapshot,
   onClearHistory,
@@ -81,10 +104,33 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
   const [coFilter, setCoFilter] = useState<'all' | 'unlinked'>('all');
   const [addrInput, setAddrInput] = useState<string>('');
   const [addrError, setAddrError] = useState<string>('');
+  const [bindCatalogId, setBindCatalogId] = useState<string>('');
+  const [replaceBoundName, setReplaceBoundName] = useState<boolean>(false);
+
+  const allCatalogItems = useMemo(
+    () => [...customCatalog, ...KNX_CATALOG],
+    [customCatalog]
+  );
 
   useEffect(() => {
     setCoFilter('all');
-  }, [device?.id]);
+    if (!device) {
+      setBindCatalogId('');
+      setReplaceBoundName(false);
+      return;
+    }
+    setReplaceBoundName(isGenericDeviceName(device));
+    const orderLow = (device.orderNumber || '').trim().toLowerCase();
+    const mfgFirst = (device.manufacturer || '').trim().toLowerCase().split(/\s+/)[0] || '';
+    const best =
+      customCatalog.find((c) => orderLow && c.orderNumber.toLowerCase() === orderLow) ??
+      customCatalog.find((c) => mfgFirst && c.manufacturer.toLowerCase().includes(mfgFirst)) ??
+      customCatalog[0] ??
+      KNX_CATALOG.find((c) => orderLow && c.orderNumber.toLowerCase() === orderLow) ??
+      KNX_CATALOG.find((c) => mfgFirst && c.manufacturer.toLowerCase().includes(mfgFirst)) ??
+      KNX_CATALOG[0];
+    setBindCatalogId(best?.id ?? '');
+  }, [device?.id, customCatalog]);
 
   const paneStyle = { ['--inspector-w' as string]: `${width}px` } as React.CSSProperties;
 
@@ -801,9 +847,21 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
               </div>
 
               {activeParameters.length === 0 ? (
-                <p className="text-xs text-slate-500 dark:text-slate-400 py-6 text-center">
-                  Keine Geräteparameter im Applikationsprogramm hinterlegt.
-                </p>
+                <div className="py-6 px-3 text-center space-y-2.5 rounded-lg border border-dashed border-slate-200 dark:border-slate-800">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Keine Geräteparameter im Applikationsprogramm hinterlegt.
+                  </p>
+                  {onOpenCatalogForDevice && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenCatalogForDevice(device.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md transition-colors"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                      Produktdatenbank / .knxprod verknüpfen
+                    </button>
+                  )}
+                </div>
               ) : (
                 sectionGroups.map((group) => (
                   <section
@@ -993,6 +1051,87 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                 </dd>
               </div>
             </dl>
+
+            {onBindCatalogProduct && (
+              <div className="rounded-lg border border-sky-200 dark:border-sky-900/70 bg-sky-50/50 dark:bg-sky-950/20 p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-950 dark:text-sky-100">
+                    <PackageCheck className="w-4 h-4 text-sky-700 dark:text-sky-400 shrink-0" aria-hidden="true" />
+                    <span>Produktdatenbank verknüpfen</span>
+                  </div>
+                  {onOpenCatalogForDevice && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenCatalogForDevice(device.id)}
+                      className="text-[11px] font-semibold text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
+                    >
+                      Katalog / .knxprod…
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                  Überträgt Klartext-Parameter &amp; KOs aus dem Katalog auf PA{' '}
+                  <span className="font-mono font-semibold">{physAddr}</span> (PA, Raum &amp; GA-Links bleiben erhalten).
+                </p>
+
+                <div className="space-y-2">
+                  <label htmlFor="dev-catalog-bind" className="sr-only">
+                    Produktdatenbank auswählen
+                  </label>
+                  <select
+                    id="dev-catalog-bind"
+                    value={bindCatalogId}
+                    onChange={(e) => setBindCatalogId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
+                  >
+                    {customCatalog.length > 0 && (
+                      <optgroup label="Importierte Produktdatenbanken (.knxprod / XML)">
+                        {customCatalog.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.manufacturer} · {item.name} ({item.defaultParameters.length} Param)
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="Integrierter Basiskatalog">
+                      {KNX_CATALOG.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.manufacturer} · {item.name} ({item.defaultParameters.length} Param)
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+
+                  <label className="inline-flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={replaceBoundName}
+                      onChange={(e) => setReplaceBoundName(e.target.checked)}
+                      className="rounded border-slate-300 text-sky-700 focus:ring-sky-600"
+                    />
+                    <span>Gerätenamen aus Produktdatenbank übernehmen</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={!bindCatalogId}
+                    onClick={() => {
+                      const chosen = allCatalogItems.find((c) => c.id === bindCatalogId);
+                      if (chosen) {
+                        onBindCatalogProduct(device.id, chosen, {
+                          replaceName: replaceBoundName,
+                        });
+                      }
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-md transition-colors"
+                  >
+                    <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    Mit diesem Gerät verknüpfen
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
               <button

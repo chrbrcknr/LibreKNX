@@ -747,34 +747,137 @@ export async function programBusDevice(
   };
 }
 
+export interface BusScanProgress {
+  scanned: number;
+  total: number;
+  found: number;
+  currentRange: string;
+  aborted?: boolean;
+}
+
+export interface ScanBusLineOptions {
+  area: number;
+  line: number;
+  startDevice: number;
+  endDevice: number;
+  chunkSize?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: BusScanProgress, devicesSoFar: KnxBusDeviceInfo[]) => void;
+}
+
+function mergeScannedDevices(
+  target: Map<string, KnxBusDeviceInfo>,
+  incoming: KnxBusDeviceInfo[]
+): KnxBusDeviceInfo[] {
+  for (const item of incoming) {
+    target.set(item.physicalAddress, item);
+  }
+  return Array.from(target.values()).sort((a, b) => {
+    const devA = Number(a.physicalAddress.split('.')[2] ?? 0);
+    const devB = Number(b.physicalAddress.split('.')[2] ?? 0);
+    return devA - devB;
+  });
+}
+
+async function runChunkedBusScan(
+  opts: ScanBusLineOptions,
+  fetchChunk: (chunkStart: number, chunkEnd: number) => Promise<KnxBusDeviceInfo[]>
+): Promise<KnxBusDeviceInfo[]> {
+  const start = Math.max(0, Math.min(255, opts.startDevice));
+  const end = Math.max(start, Math.min(255, opts.endDevice));
+  const total = end - start + 1;
+  const chunkSize = Math.max(1, Math.min(32, opts.chunkSize ?? 12));
+  const byPa = new Map<string, KnxBusDeviceInfo>();
+
+  let scanned = 0;
+  for (let chunkStart = start; chunkStart <= end; chunkStart += chunkSize) {
+    if (opts.signal?.aborted) {
+      opts.onProgress?.(
+        {
+          scanned,
+          total,
+          found: byPa.size,
+          currentRange: `${opts.area}.${opts.line}.${chunkStart}`,
+          aborted: true,
+        },
+        Array.from(byPa.values())
+      );
+      break;
+    }
+
+    const chunkEnd = Math.min(end, chunkStart + chunkSize - 1);
+    const currentRange = `${opts.area}.${opts.line}.${chunkStart}–${chunkEnd}`;
+    opts.onProgress?.(
+      {
+        scanned,
+        total,
+        found: byPa.size,
+        currentRange,
+      },
+      Array.from(byPa.values())
+    );
+
+    const chunkDevices = await fetchChunk(chunkStart, chunkEnd);
+    const ordered = mergeScannedDevices(byPa, chunkDevices);
+    scanned = Math.min(total, chunkEnd - start + 1);
+
+    opts.onProgress?.(
+      {
+        scanned,
+        total,
+        found: ordered.length,
+        currentRange,
+        aborted: Boolean(opts.signal?.aborted),
+      },
+      ordered
+    );
+  }
+
+  return Array.from(byPa.values()).sort((a, b) => {
+    const devA = Number(a.physicalAddress.split('.')[2] ?? 0);
+    const devB = Number(b.physicalAddress.split('.')[2] ?? 0);
+    return devA - devB;
+  });
+}
+
 export async function scanBusLine(
   runtime: RuntimeEnvironment,
-  opts: { area: number; line: number; startDevice: number; endDevice: number }
+  opts: ScanBusLineOptions
 ): Promise<KnxBusDeviceInfo[]> {
   if (runtime === 'home-assistant') {
-    const res = await callHaWs<{ devices?: KnxBusDeviceInfo[] }>(
-      {
-        type: 'libreknx_ha/scan_line',
-        area: opts.area,
-        line: opts.line,
-        start_device: opts.startDevice,
-        end_device: opts.endDevice,
-      },
-      60000
-    );
-    return res.devices ?? [];
+    return runChunkedBusScan(opts, async (chunkStart, chunkEnd) => {
+      const res = await callHaWs<{ devices?: KnxBusDeviceInfo[] }>(
+        {
+          type: 'libreknx_ha/scan_line',
+          area: opts.area,
+          line: opts.line,
+          start_device: chunkStart,
+          end_device: chunkEnd,
+        },
+        90000
+      );
+      return res.devices ?? [];
+    });
   }
   if (runtime === 'standalone-server') {
-    const resp = await fetch('/api/knx/device/scan-line', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(opts),
+    return runChunkedBusScan(opts, async (chunkStart, chunkEnd) => {
+      const resp = await fetch('/api/knx/device/scan-line', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: opts.signal,
+        body: JSON.stringify({
+          area: opts.area,
+          line: opts.line,
+          startDevice: chunkStart,
+          endDevice: chunkEnd,
+        }),
+      });
+      const data = (await resp.json()) as { error?: string; devices?: KnxBusDeviceInfo[] };
+      if (!resp.ok) {
+        throw new Error(data.error || 'Linien-Bus-Scan fehlgeschlagen.');
+      }
+      return data.devices ?? [];
     });
-    const data = (await resp.json()) as { error?: string; devices?: KnxBusDeviceInfo[] };
-    if (!resp.ok) {
-      throw new Error(data.error || 'Linien-Bus-Scan fehlgeschlagen.');
-    }
-    return data.devices ?? [];
   }
   throw new Error(
     'Linien-Bus-Scan erfordert eine aktive Verbindung zum Standalone-Server oder Home Assistant KNX-Gateway.'
@@ -890,19 +993,27 @@ export async function queryBusOpenKnxFileTransfer(
 
 export async function recoverBusLine(
   runtime: RuntimeEnvironment,
-  opts: { area: number; line: number; startDevice: number; endDevice: number }
+  opts: ScanBusLineOptions
 ): Promise<KnxBusDeviceInfo[]> {
   if (runtime === 'standalone-server') {
-    const resp = await fetch('/api/knx/device/recover-line', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(opts),
+    return runChunkedBusScan(opts, async (chunkStart, chunkEnd) => {
+      const resp = await fetch('/api/knx/device/recover-line', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: opts.signal,
+        body: JSON.stringify({
+          area: opts.area,
+          line: opts.line,
+          startDevice: chunkStart,
+          endDevice: chunkEnd,
+        }),
+      });
+      const data = (await resp.json()) as { error?: string; devices?: KnxBusDeviceInfo[] };
+      if (!resp.ok) {
+        throw new Error(data.error || 'Bus-Recovery-Scan fehlgeschlagen.');
+      }
+      return data.devices ?? [];
     });
-    const data = (await resp.json()) as { error?: string; devices?: KnxBusDeviceInfo[] };
-    if (!resp.ok) {
-      throw new Error(data.error || 'Bus-Recovery-Scan fehlgeschlagen.');
-    }
-    return data.devices ?? [];
   }
   return scanBusLine(runtime, opts);
 }

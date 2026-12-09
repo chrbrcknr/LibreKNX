@@ -44,7 +44,10 @@ import {
   subscribeLiveBusEvents,
 } from './utils/knxTransportBridge';
 import { mergeCatalogItems } from './utils/catalogBackup';
-import { instantiateCatalogDevice } from './utils/parameterConditions';
+import {
+  applyCatalogProductToDevice,
+  instantiateCatalogDevice,
+} from './utils/parameterConditions';
 import {
   ProjectHistoryMap,
   ProjectVersionSnapshot,
@@ -134,6 +137,7 @@ export default function App() {
   const [importModalTab, setImportModalTab] = useState<ImportModalTab>('knxproj');
   const [initialMergeProjectIds, setInitialMergeProjectIds] = useState<string[]>([]);
   const [catalogContextRoomId, setCatalogContextRoomId] = useState<string | undefined>(undefined);
+  const [catalogTargetDeviceId, setCatalogTargetDeviceId] = useState<string | null>(null);
   const [isCatalogOpen, setIsCatalogOpen] = useState(false);
   const [isLinuxGuideOpen, setIsLinuxGuideOpen] = useState(false);
   const [isIpInterfaceOpen, setIsIpInterfaceOpen] = useState(false);
@@ -748,6 +752,34 @@ export default function App() {
     showNotice('Importiertes Katalogprodukt entfernt.');
   };
 
+  const handleBindCatalogProduct = (
+    deviceId: string,
+    item: CatalogItem,
+    opts?: { replaceName?: boolean }
+  ) => {
+    const existing = activeProject.devices.find((d) => d.id === deviceId);
+    if (!existing) return;
+    const updated = applyCatalogProductToDevice(existing, item, opts);
+    const pa = `${updated.areaAddress}.${updated.lineAddress}.${updated.deviceAddress}`;
+    updateActiveProject(
+      (proj) => ({
+        ...proj,
+        devices: proj.devices.map((d) => (d.id === deviceId ? updated : d)),
+      }),
+      `Produktdatenbank „${item.name}“ mit PA ${pa} verknüpft`
+    );
+    setSelectedDeviceId(deviceId);
+    showNotice(
+      `„${item.name}“ mit PA ${pa} verknüpft (${updated.parameters.length} Parameter, ${updated.comObjects.length} KOs).`
+    );
+  };
+
+  const handleOpenCatalogForDevice = (deviceId: string) => {
+    setCatalogContextRoomId(undefined);
+    setCatalogTargetDeviceId(deviceId);
+    setIsCatalogOpen(true);
+  };
+
   const handleExportKnxproj = async () => {
     const bytes = await exportProjectToKnxprojBytes(activeProject);
     const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/zip' });
@@ -1050,6 +1082,7 @@ export default function App() {
             onOpenDeviceParameters={handleOpenDeviceParameters}
             onAddSpace={handleAddSpace}
             onOpenCatalog={(roomId) => {
+              setCatalogTargetDeviceId(null);
               setCatalogContextRoomId(roomId);
               setIsCatalogOpen(true);
             }}
@@ -1067,6 +1100,7 @@ export default function App() {
             onProgramAllLine={handleProgramAllLine}
             onAddLine={handleAddLine}
             onOpenCatalog={() => {
+              setCatalogTargetDeviceId(null);
               setCatalogContextRoomId(undefined);
               setIsCatalogOpen(true);
             }}
@@ -1088,6 +1122,7 @@ export default function App() {
             onUnlinkGroupAddress={handleUnlinkGroupAddress}
             onToggleComFlag={handleToggleComFlag}
             onOpenIpInterface={() => setIsIpInterfaceOpen(true)}
+            onOpenCatalogForDevice={handleOpenCatalogForDevice}
             onNotify={showNotice}
           />
         )}
@@ -1134,6 +1169,7 @@ export default function App() {
               projectHistory={projectHistory[activeProject.id] ?? []}
               groupAddresses={activeProject.groupAddresses}
               spaces={activeProject.spaces}
+              customCatalog={customCatalog}
               language={language}
               width={inspectorWidth}
               onUpdateDevice={handleUpdateDevice}
@@ -1143,6 +1179,8 @@ export default function App() {
               onUnlinkGroupAddress={handleUnlinkGroupAddress}
               onToggleComFlag={handleToggleComFlag}
               onOpenParametersPage={() => setActiveTab('parameters')}
+              onBindCatalogProduct={handleBindCatalogProduct}
+              onOpenCatalogForDevice={handleOpenCatalogForDevice}
               onRevertVersion={handleRevertVersion}
               onSaveSnapshot={handleSaveManualSnapshot}
               onClearHistory={handleClearProjectHistory}
@@ -1167,11 +1205,16 @@ export default function App() {
         isOpen={isCatalogOpen}
         project={activeProject}
         defaultRoomId={catalogContextRoomId}
+        defaultTargetDeviceId={catalogTargetDeviceId}
         customCatalog={customCatalog}
         onImportCatalogItems={handleImportCatalogItems}
         onDeleteCatalogItem={handleDeleteCatalogItem}
-        onClose={() => setIsCatalogOpen(false)}
+        onClose={() => {
+          setIsCatalogOpen(false);
+          setCatalogTargetDeviceId(null);
+        }}
         onAddDevice={handleAddDeviceFromCatalog}
+        onBindDevice={handleBindCatalogProduct}
       />
 
       <LinuxOpenSourceModal

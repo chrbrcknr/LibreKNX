@@ -184,6 +184,130 @@ export function instantiateCatalogDevice(
   };
 }
 
+export interface ApplyCatalogProductOptions {
+  replaceName?: boolean;
+  preserveGroupLinks?: boolean;
+  preserveParameterValues?: boolean;
+}
+
+export function isGenericDeviceName(device: KnxDevice): boolean {
+  const trimmed = (device.name || '').trim();
+  if (!trimmed) return true;
+  const pa = `${device.areaAddress}.${device.lineAddress}.${device.deviceAddress}`;
+  if (trimmed.endsWith(`(${pa})`)) return true;
+  if (/^(Neues Gerät|Unbekannt|KNX Gerät\s+\d+\.\d+\.\d+|Gerät\s+\d+\.\d+\.\d+)/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Applies a catalog / imported `.knxprod` product definition onto an existing topology device,
+ * replacing cryptic/empty parameters and ComObjects while preserving PA, room, custom name,
+ * and existing GroupAddress links matched by communication object number.
+ */
+export function applyCatalogProductToDevice(
+  existing: KnxDevice,
+  item: CatalogItem,
+  opts?: ApplyCatalogProductOptions
+): KnxDevice {
+  const fresh = instantiateCatalogDevice(
+    item,
+    existing.id,
+    existing.areaAddress,
+    existing.lineAddress,
+    existing.deviceAddress,
+    existing.roomId
+  );
+
+  // Carry over compatible existing parameter values (matched by name or label)
+  let nextParameters = fresh.parameters;
+  if (opts?.preserveParameterValues !== false && existing.parameters.length > 0) {
+    const byName = new Map<string, DeviceParameter>();
+    const byLabel = new Map<string, DeviceParameter>();
+    for (const ep of existing.parameters) {
+      if (ep.name) byName.set(ep.name.trim().toLowerCase(), ep);
+      if (ep.label) byLabel.set(ep.label.trim().toLowerCase(), ep);
+    }
+
+    nextParameters = fresh.parameters.map((np) => {
+      const match =
+        byName.get(np.name.trim().toLowerCase()) ??
+        byLabel.get(np.label.trim().toLowerCase());
+      if (!match || match.value === '' || match.value === undefined) return np;
+
+      if (np.type === 'number') {
+        const num = Number(match.value);
+        return Number.isFinite(num) ? { ...np, value: num } : np;
+      }
+      if (np.type === 'boolean') {
+        const raw = String(match.value).trim().toLowerCase();
+        if (match.value === true || raw === '1' || raw === 'true') return { ...np, value: true };
+        if (match.value === false || raw === '0' || raw === 'false') return { ...np, value: false };
+        return np;
+      }
+      if (np.type === 'select' && np.options) {
+        const strVal = String(match.value);
+        if (np.options.some((o) => o.value === strVal)) {
+          return { ...np, value: strVal };
+        }
+        return np;
+      }
+      return { ...np, value: String(match.value) };
+    });
+  }
+
+  // Carry over existing GroupAddress links matched by CO number, keeping unmatched linked COs intact
+  let nextComObjects = fresh.comObjects;
+  if (opts?.preserveGroupLinks !== false && existing.comObjects.length > 0) {
+    const existingByNumber = new Map<number, ComObject>();
+    for (const eco of existing.comObjects) {
+      if (!existingByNumber.has(eco.number)) {
+        existingByNumber.set(eco.number, eco);
+      }
+    }
+
+    const matchedNumbers = new Set<number>();
+    nextComObjects = fresh.comObjects.map((nco) => {
+      const match = existingByNumber.get(nco.number);
+      if (!match || match.groupAddressIds.length === 0) return nco;
+      matchedNumbers.add(nco.number);
+      return {
+        ...nco,
+        groupAddressIds: [...match.groupAddressIds],
+        sendingGroupAddressId: match.sendingGroupAddressId ?? match.groupAddressIds[0],
+      };
+    });
+
+    for (const eco of existing.comObjects) {
+      if (eco.groupAddressIds.length > 0 && !matchedNumbers.has(eco.number)) {
+        nextComObjects.push({
+          ...eco,
+          groupAddressIds: [...eco.groupAddressIds],
+        });
+      }
+    }
+  }
+
+  const shouldReplaceName =
+    opts?.replaceName === true ||
+    (opts?.replaceName === undefined && isGenericDeviceName(existing));
+
+  return {
+    ...fresh,
+    name: shouldReplaceName ? item.name : existing.name,
+    isCoupler: existing.isCoupler ?? fresh.isCoupler,
+    comObjects: nextComObjects,
+    parameters: nextParameters,
+    programming: {
+      ...existing.programming,
+      Par: false,
+      Cfg: false,
+    },
+    lastModified: new Date().toISOString().slice(0, 10),
+  };
+}
+
 function formatSingleTestToken(
   token: string,
   parent: DeviceParameter | undefined
