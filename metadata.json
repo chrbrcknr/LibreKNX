@@ -1,0 +1,8 @@
+{
+  "name": "LibreKNX",
+  "description": "Cross-platform open-source workbench for KNX across web, Linux, and Home Assistant (HACS): topology, group addresses, parameter editor, bus scan, and live bus monitor — compatible with unencrypted .knxproj and .knxprod files",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

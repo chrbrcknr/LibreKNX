@@ -1,0 +1,14 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "LibreKNX Workbench einrichten",
+        "description": "Registriert das LibreKNX-Sidebar-Panel in Home Assistant und nutzt die bereits eingerichtete KNX-Integration (xknx) direkt für Telegramme und den Bus-Monitor."
+      }
+    },
+    "abort": {
+      "already_configured": "LibreKNX ist bereits eingerichtet.",
+      "knx_not_configured": "Bitte zuerst die offizielle KNX-Integration in Home Assistant einrichten."
+    }
+  }
+}

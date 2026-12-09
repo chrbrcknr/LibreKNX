@@ -1,0 +1,17 @@
+services:
+  libreknx:
+    build: .
+    container_name: libreknx
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    # Fuer echtes KNXnet/IP UDP-Multicast-Discovery (224.0.23.12:3671) und Routing
+    # unter Linux statt "ports" einkommentieren:
+    # network_mode: host
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      LIBREKNX_DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data

@@ -1,0 +1,9 @@
+node_modules
+dist
+dist-server
+data
+.git
+.playwright-cli
+.aistudio
+*.log
+custom_components/libreknx_ha/www/app

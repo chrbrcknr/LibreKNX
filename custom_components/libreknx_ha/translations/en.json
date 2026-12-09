@@ -1,0 +1,14 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up LibreKNX Workbench",
+        "description": "Registers the LibreKNX sidebar panel in Home Assistant and uses your existing KNX integration (xknx) directly for sending telegrams and live bus monitoring."
+      }
+    },
+    "abort": {
+      "already_configured": "LibreKNX is already configured.",
+      "knx_not_configured": "Please configure the official Home Assistant KNX integration first."
+    }
+  }
+}
