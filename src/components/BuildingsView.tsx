@@ -1,33 +1,36 @@
 import React, { useMemo, useState } from 'react';
-import { Building2, ChevronRight, Cpu, Layers, Plus } from 'lucide-react';
+import { Building2, ChevronRight, Cpu, Layers, Plus, Trash2 } from 'lucide-react';
 import { BuildingSpace, KnxDevice, KnxProject } from '../types/knx';
 import { formatPhysicalAddress } from '../utils/knxDpt';
+import { formatSpaceWithFloor } from '../core/projectCommands';
 import { useResizableColumns } from '../hooks/useResizableColumns';
 import { ColumnResizeHandle, ResizableSplitHandle } from './ResizableDivider';
 
 interface BuildingsViewProps {
   project: KnxProject;
   selectedDeviceId: string | null;
+  selectedSpaceId: string | null;
   searchQuery: string;
   onSelectDevice: (id: string) => void;
+  onSelectSpace: (id: string | null) => void;
   onOpenDeviceParameters: (id: string) => void;
   onAddSpace: (name: string, type: BuildingSpace['type'], parentId: string | null) => void;
+  onDeleteSpace: (spaceId: string) => void;
   onOpenCatalog: (defaultRoomId?: string) => void;
 }
 
 export const BuildingsView: React.FC<BuildingsViewProps> = ({
   project,
   selectedDeviceId,
+  selectedSpaceId,
   searchQuery,
   onSelectDevice,
+  onSelectSpace,
   onOpenDeviceParameters,
   onAddSpace,
+  onDeleteSpace,
   onOpenCatalog,
 }) => {
-  const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(
-    project.spaces[0]?.id ?? null
-  );
-  const [showAddRoom, setShowAddRoom] = useState(false);
   const [newRoomName, setNewRoomName] = useState('');
   const [newRoomType, setNewRoomType] = useState<BuildingSpace['type']>('Room');
   const [roomError, setRoomError] = useState('');
@@ -114,7 +117,6 @@ export const BuildingsView: React.FC<BuildingsViewProps> = ({
     setRoomError('');
     onAddSpace(newRoomName.trim(), newRoomType, selectedSpaceId);
     setNewRoomName('');
-    setShowAddRoom(false);
   };
 
   function renderTree(parentId: string | null, depth = 0): React.ReactNode {
@@ -122,34 +124,53 @@ export const BuildingsView: React.FC<BuildingsViewProps> = ({
     return children.map((space) => {
       const isSelected = space.id === selectedSpaceId;
       const devCount = project.devices.filter((d) => d.roomId === space.id).length;
+      const canDelete = space.type !== 'Building';
       return (
         <div key={space.id}>
-          <button
-            type="button"
-            onClick={() => setSelectedSpaceId(space.id)}
-            style={{ paddingLeft: `${12 + depth * 14}px` }}
-            className={`w-full flex items-center justify-between gap-2 pr-3 py-1.5 text-left text-xs rounded-md transition-colors ${
+          <div
+            className={`group flex items-center justify-between gap-1 rounded-md transition-colors ${
               isSelected
                 ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200 font-semibold'
                 : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
             }`}
           >
-            <span className="flex items-center gap-1.5 truncate">
-              {space.type === 'Building' ? (
-                <Building2 className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-              ) : space.type === 'Floor' ? (
-                <Layers className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="w-3 h-3 shrink-0 text-slate-400" aria-hidden="true" />
-              )}
-              <span className="truncate">{space.name}</span>
-            </span>
-            {devCount > 0 && (
-              <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
-                {devCount}
+            <button
+              type="button"
+              onClick={() => onSelectSpace(space.id)}
+              style={{ paddingLeft: `${12 + depth * 14}px` }}
+              className="flex-1 flex items-center justify-between gap-2 py-1.5 pr-1 text-left text-xs min-w-0"
+            >
+              <span className="flex items-center gap-1.5 truncate">
+                {space.type === 'Building' ? (
+                  <Building2 className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                ) : space.type === 'Floor' ? (
+                  <Layers className="w-3.5 h-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="w-3 h-3 shrink-0 text-slate-400" aria-hidden="true" />
+                )}
+                <span className="truncate">{space.name}</span>
               </span>
+              {devCount > 0 && (
+                <span className="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
+                  {devCount}
+                </span>
+              )}
+            </button>
+            {canDelete && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteSpace(space.id);
+                }}
+                aria-label={`${space.name} löschen`}
+                title={`${space.name} löschen`}
+                className="p-1 mr-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
             )}
-          </button>
+          </div>
           {renderTree(space.id, depth + 1)}
         </div>
       );
@@ -164,68 +185,69 @@ export const BuildingsView: React.FC<BuildingsViewProps> = ({
       <aside
         aria-label="Gebäudestruktur"
         style={sidebarStyle}
-        className="w-full lg:w-[var(--bld-sidebar-w)] shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 flex flex-col max-h-[280px] lg:max-h-full"
+        className="w-full lg:w-[var(--bld-sidebar-w)] shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 flex flex-col max-h-[360px] lg:max-h-full"
       >
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <h2 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
             Gebäudestruktur
           </h2>
-          <button
-            type="button"
-            onClick={() => setShowAddRoom((v) => !v)}
-            aria-label="Raum oder Etage hinzufügen"
-            className="p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-          >
-            <Plus className="w-3.5 h-3.5" />
-          </button>
+          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+            {project.spaces.length}
+          </span>
         </div>
 
-        {showAddRoom && (
-          <form
-            onSubmit={handleCreateRoom}
-            className="p-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 space-y-2"
-          >
-            <label htmlFor="new-space-name" className="sr-only">
-              Name des Raums
+        {/* Always-visible Create Building/Floor/Room/DistributionBoard Form */}
+        <form
+          onSubmit={handleCreateRoom}
+          aria-label="Bereich oder Raum anlegen"
+          className="p-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 space-y-2"
+        >
+          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="font-medium text-slate-700 dark:text-slate-300">Neuen Bereich anlegen</span>
+            <span className="truncate max-w-[140px]" title={selectedSpace?.name ?? 'Automatisch'}>
+              {newRoomType === 'Building' ? 'Oberste Ebene' : `in: ${selectedSpace?.name ?? 'Auto'}`}
+            </span>
+          </div>
+          <label htmlFor="new-space-name" className="sr-only">
+            Name des Raums
+          </label>
+          <input
+            id="new-space-name"
+            type="text"
+            value={newRoomName}
+            onChange={(e) => setNewRoomName(e.target.value)}
+            placeholder="z. B. Flur, UV-OG, Besprechung"
+            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+          />
+          <div className="flex items-center gap-2">
+            <label htmlFor="new-space-type" className="sr-only">
+              Raumtyp
             </label>
-            <input
-              id="new-space-name"
-              type="text"
-              value={newRoomName}
-              onChange={(e) => setNewRoomName(e.target.value)}
-              placeholder="z. B. Besprechungsraum B"
-              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
-            />
-            <div className="flex items-center gap-2">
-              <label htmlFor="new-space-type" className="sr-only">
-                Raumtyp
-              </label>
-              <select
-                id="new-space-type"
-                value={newRoomType}
-                onChange={(e) => setNewRoomType(e.target.value as BuildingSpace['type'])}
-                className="flex-1 px-2 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
-              >
-                <option value="Room">Raum</option>
-                <option value="DistributionBoard">Verteiler / UV</option>
-                <option value="Floor">Etage</option>
-                <option value="Building">Gebäude</option>
-              </select>
-              <button
-                type="submit"
-                className="px-2.5 py-1 text-xs font-semibold bg-sky-700 text-white rounded hover:bg-sky-800"
-              >
-                Anlegen
-              </button>
-            </div>
-            {roomError && <p className="text-[11px] text-rose-600">{roomError}</p>}
-          </form>
-        )}
+            <select
+              id="new-space-type"
+              value={newRoomType}
+              onChange={(e) => setNewRoomType(e.target.value as BuildingSpace['type'])}
+              className="flex-1 px-2 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded"
+            >
+              <option value="Room">Raum</option>
+              <option value="DistributionBoard">Verteiler / UV</option>
+              <option value="Floor">Etage</option>
+              <option value="Building">Gebäude</option>
+            </select>
+            <button
+              type="submit"
+              className="px-2.5 py-1 text-xs font-semibold bg-sky-700 text-white rounded hover:bg-sky-800 whitespace-nowrap shrink-0"
+            >
+              Anlegen
+            </button>
+          </div>
+          {roomError && <p className="text-[11px] text-rose-600">{roomError}</p>}
+        </form>
 
         <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
           <button
             type="button"
-            onClick={() => setSelectedSpaceId(null)}
+            onClick={() => onSelectSpace(null)}
             className={`w-full flex items-center justify-between px-3 py-1.5 text-xs rounded-md transition-colors ${
               selectedSpaceId === null
                 ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-800 dark:text-sky-200 font-semibold'
@@ -256,20 +278,38 @@ export const BuildingsView: React.FC<BuildingsViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
             <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              {selectedSpace ? selectedSpace.name : 'Gesamtes Gebäude'}
+              {selectedSpace
+                ? formatSpaceWithFloor(selectedSpace.id, project.spaces, { includeBuilding: true })
+                : 'Gesamtes Gebäude'}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
               {filteredDevices.length} zugeordnete KNX-Teilnehmer
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onOpenCatalog(selectedSpace?.id)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            Gerät in Raum einfügen
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedSpace && selectedSpace.type !== 'Building' && (
+              <button
+                type="button"
+                onClick={() => onDeleteSpace(selectedSpace.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                {selectedSpace.type === 'Floor'
+                  ? 'Etage löschen'
+                  : selectedSpace.type === 'DistributionBoard'
+                  ? 'Verteiler löschen'
+                  : 'Raum löschen'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenCatalog(selectedSpace?.id)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              Gerät in Raum einfügen
+            </button>
+          </div>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
@@ -384,8 +424,7 @@ export const BuildingsView: React.FC<BuildingsViewProps> = ({
                       dev.lineAddress,
                       dev.deviceAddress
                     );
-                    const roomName =
-                      project.spaces.find((s) => s.id === dev.roomId)?.name ?? 'Nicht zugewiesen';
+                    const roomName = formatSpaceWithFloor(dev.roomId, project.spaces);
                     const isSelected = dev.id === selectedDeviceId;
                     const isSynced =
                       dev.programming.Adr &&

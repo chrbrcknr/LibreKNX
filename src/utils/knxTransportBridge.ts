@@ -17,7 +17,15 @@ import {
   decodeDptPayload,
   encodeDptValue,
 } from './knxDpt';
-import { compileDeviceMemoryImage } from './knxMemoryImage';
+import {
+  compileDeviceMemoryImage,
+  decodeParametersFromMemoryRanges,
+  getReadableParameterMemoryRanges,
+} from './knxMemoryImage';
+import type { ExtendedBusDeviceInfo } from '../core/busScanMerge';
+import { suggestCatalogMatches } from '../core/catalogMatching';
+import { formatPhysicalAddress } from './knxDpt';
+import { resolveKnxManufacturerName } from './knxManufacturers';
 
 export type RuntimeEnvironment = 'home-assistant' | 'standalone-server' | 'browser-only';
 
@@ -1016,6 +1024,144 @@ export async function recoverBusLine(
     });
   }
   return scanBusLine(runtime, opts);
+}
+
+export async function readBusDeviceParameters(
+  runtime: RuntimeEnvironment,
+  busInfo: KnxBusDeviceInfo,
+  templateDevice: KnxDevice
+): Promise<Array<{ paramId: string; label: string; value: string | number | boolean }>> {
+  const ranges = getReadableParameterMemoryRanges(templateDevice);
+  if (ranges.length === 0) return [];
+
+  const readRanges: Array<{ address: number; bytes: number[] }> = [];
+  for (const range of ranges) {
+    const res = await readBusMemoryRange(runtime, busInfo.physicalAddress, range.address, range.length);
+    if (!res.error && res.bytes.length > 0) {
+      readRanges.push({ address: range.address, bytes: res.bytes });
+    }
+  }
+  if (readRanges.length === 0) return [];
+
+  const decoded = decodeParametersFromMemoryRanges(templateDevice, readRanges);
+  return decoded.parameters.map((p) => ({
+    paramId: p.id,
+    label: p.label,
+    value: p.value,
+  }));
+}
+
+export interface ReadAllBusDevicesOptions {
+  endDevice?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: { lineLabel: string; scanned: number; total: number; found: number }) => void;
+}
+
+export async function readAllBusDevicesAndParameters(
+  runtime: RuntimeEnvironment,
+  project: KnxProject,
+  customCatalog: CatalogItem[],
+  opts?: ReadAllBusDevicesOptions
+): Promise<ExtendedBusDeviceInfo[]> {
+  if (runtime === 'browser-only') {
+    throw new Error(
+      'Auslesen erfordert eine aktive Verbindung zum Standalone-Server (IP-Interface oder Virtueller Test-Bus) bzw. Home Assistant.'
+    );
+  }
+
+  const areaById = new Map(project.areas.map((a) => [a.id, a.address]));
+  const lineTargets = new Map<string, { area: number; line: number; endDevice: number }>();
+
+  for (const line of project.lines) {
+    const area = areaById.get(line.areaId) ?? 1;
+    const key = `${area}.${line.address}`;
+    const maxDev = project.devices
+      .filter((d) => d.areaAddress === area && d.lineAddress === line.address)
+      .reduce((m, d) => Math.max(m, d.deviceAddress), 0);
+    lineTargets.set(key, {
+      area,
+      line: line.address,
+      endDevice: opts?.endDevice ?? Math.max(63, Math.min(255, maxDev + 16)),
+    });
+  }
+
+  if (lineTargets.size === 0) {
+    lineTargets.set('1.1', { area: 1, line: 1, endDevice: opts?.endDevice ?? 63 });
+  }
+
+  const allFound: KnxBusDeviceInfo[] = [];
+  for (const target of lineTargets.values()) {
+    if (opts?.signal?.aborted) break;
+    const found = await recoverBusLine(runtime, {
+      area: target.area,
+      line: target.line,
+      startDevice: 0,
+      endDevice: target.endDevice,
+      chunkSize: 16,
+      signal: opts?.signal,
+      onProgress: (p) => {
+        opts?.onProgress?.({
+          lineLabel: `${target.area}.${target.line}`,
+          scanned: p.scanned,
+          total: p.total,
+          found: allFound.length + p.found,
+        });
+      },
+    });
+    allFound.push(...found.filter((d) => d.reachable));
+  }
+
+  const deviceByPa = new Map<string, KnxDevice>(
+    project.devices.map((d) => [formatPhysicalAddress(d.areaAddress, d.lineAddress, d.deviceAddress), d])
+  );
+
+  const extended: ExtendedBusDeviceInfo[] = [];
+  for (const busInfo of allFound) {
+    let templateDevice: KnxDevice | undefined = deviceByPa.get(busInfo.physicalAddress);
+    if ((!templateDevice || !templateDevice.memoryMap) && customCatalog.length > 0) {
+      const resolvedMfr = resolveKnxManufacturerName(busInfo.manufacturerId) || '';
+      const dummyDev: KnxDevice = templateDevice ?? {
+        id: `TEMP-${busInfo.physicalAddress}`,
+        name: busInfo.recoveredProductName || resolvedMfr || '',
+        manufacturer: resolvedMfr,
+        orderNumber: '',
+        description: '',
+        areaAddress: Number(busInfo.physicalAddress.split('.')[0] ?? 1),
+        lineAddress: Number(busInfo.physicalAddress.split('.')[1] ?? 1),
+        deviceAddress: Number(busInfo.physicalAddress.split('.')[2] ?? 0),
+        medium: 'TP',
+        roomId: '',
+        comObjects: [],
+        parameters: [],
+        programming: { Adr: true, Prg: true, Par: true, Grp: true, Cfg: true },
+        lastModified: new Date().toISOString().slice(0, 10),
+      };
+      const matches = suggestCatalogMatches(dummyDev, customCatalog, 1);
+      if (matches.length > 0 && matches[0].item.memoryMap) {
+        templateDevice = {
+          ...dummyDev,
+          parameters: matches[0].item.defaultParameters.map((p) => ({ ...p })),
+          memoryMap: matches[0].item.memoryMap,
+        };
+      }
+    }
+
+    let decodedParameters: Array<{ paramId: string; label: string; value: string | number | boolean }> | undefined;
+    if (templateDevice && templateDevice.memoryMap) {
+      try {
+        decodedParameters = await readBusDeviceParameters(runtime, busInfo, templateDevice);
+      } catch {
+        // Parameter readback best-effort per device
+      }
+    }
+
+    extended.push({
+      ...busInfo,
+      decodedParameters,
+    });
+  }
+
+  return extended;
 }
 
 export async function fetchVirtualBusDevices(): Promise<KnxVirtualBusDeviceSummary[]> {

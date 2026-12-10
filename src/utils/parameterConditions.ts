@@ -523,6 +523,208 @@ export function buildClusterParameterTree(
   return result;
 }
 
+export function normalizeParameterMenuPath(p: {
+  section?: string;
+  subSection?: string;
+  menuPath?: string[];
+}): string[] {
+  const dedupe = (arr: string[]) => {
+    const out: string[] = [];
+    for (const raw of arr) {
+      const seg = raw.trim();
+      if (!seg) continue;
+      if (out.length > 0 && out[out.length - 1].toLowerCase() === seg.toLowerCase()) continue;
+      out.push(seg);
+    }
+    return out;
+  };
+
+  if (p.menuPath && p.menuPath.length > 0) {
+    const cleaned = dedupe(p.menuPath);
+    if (cleaned.length > 0) return cleaned;
+  }
+  const sec = p.section?.trim() || 'Allgemein';
+  const rawSub = p.subSection?.trim() || '';
+  if (!rawSub) return [sec];
+  const subSegs = rawSub
+    .split(' · ')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return dedupe([sec, ...subSegs.slice(0, 1)]);
+}
+
+export function formatRelativeSubSection(
+  subSection: string | undefined,
+  activeMenuFilter: string[],
+  groupSection: string
+): string {
+  const raw = subSection?.trim() || '';
+  if (!raw) return '';
+  const parts = raw
+    .split(' · ')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return '';
+
+  // Strip prefix already displayed in the active menu filter breadcrumb (after groupSection)
+  const filterTail =
+    activeMenuFilter.length > 1 &&
+    (!groupSection || activeMenuFilter[0].toLowerCase() === groupSection.toLowerCase())
+      ? activeMenuFilter.slice(1)
+      : [];
+
+  let dropCount = 0;
+  while (
+    dropCount < filterTail.length &&
+    dropCount < parts.length &&
+    parts[dropCount].toLowerCase() === filterTail[dropCount].toLowerCase()
+  ) {
+    dropCount += 1;
+  }
+  return parts.slice(dropCount).join(' · ');
+}
+
+export interface ParameterMenuTreeNode {
+  name: string;
+  key: string;
+  path: string[];
+  count: number;
+  children: ParameterMenuTreeNode[];
+}
+
+export function buildParameterMenuTree(
+  visibleParameters: DeviceParameter[]
+): ParameterMenuTreeNode[] {
+  if (visibleParameters.length === 0) return [];
+  const rootNodes: ParameterMenuTreeNode[] = [];
+  const nodeByKey = new Map<string, ParameterMenuTreeNode>();
+
+  for (const p of visibleParameters) {
+    const path = normalizeParameterMenuPath(p);
+    let parentChildren = rootNodes;
+    let prefix: string[] = [];
+
+    for (const segment of path) {
+      prefix = [...prefix, segment];
+      const key = prefix.join('::');
+      let node = nodeByKey.get(key);
+      if (!node) {
+        node = {
+          name: segment,
+          key,
+          path: prefix,
+          count: 0,
+          children: [],
+        };
+        nodeByKey.set(key, node);
+        parentChildren.push(node);
+      }
+      node.count += 1;
+      parentChildren = node.children;
+    }
+  }
+
+  return rootNodes;
+}
+
+export interface ParameterDisplayBranch {
+  key: string;
+  conditionText: string;
+  parentParamId?: string;
+  depth: number;
+  items: ParameterDisplayItem[];
+}
+
+export type ParameterDisplayItem = {
+  kind: 'param';
+  node: ClusteredParameterNode;
+  nestedBranches: ParameterDisplayBranch[];
+} | {
+  kind: 'branch';
+  branch: ParameterDisplayBranch;
+};
+
+/**
+ * Groups flat DFS `ClusteredParameterNode[]` into hierarchical branch blocks so:
+ * 1) Children controlled by an in-cluster parent render directly in a collapsible/clean branch under that parent.
+ * 2) Consecutive siblings sharing an external condition share ONE concise branch header instead of repeating `↳ ...` on every row.
+ */
+export function groupClusterNodesForDisplay(
+  nodes: ClusteredParameterNode[]
+): ParameterDisplayItem[] {
+  if (nodes.length === 0) return [];
+
+  let cursor = 0;
+
+  const parseParamNode = (node: ClusteredParameterNode): ParameterDisplayItem => {
+    const nestedBranches: ParameterDisplayBranch[] = [];
+    while (cursor < nodes.length && nodes[cursor].depth > node.depth) {
+      const child = nodes[cursor];
+      if (child.immediateParentId !== node.param.id) {
+        break;
+      }
+      const condText = child.conditionText || 'Aktivierte Option';
+      const branchKey = `${node.param.id}::${condText}::${cursor}`;
+      const branchItems: ParameterDisplayItem[] = [];
+      while (
+        cursor < nodes.length &&
+        nodes[cursor].depth === child.depth &&
+        nodes[cursor].immediateParentId === node.param.id &&
+        (nodes[cursor].conditionText || 'Aktivierte Option') === condText
+      ) {
+        const cur = nodes[cursor++];
+        branchItems.push(parseParamNode(cur));
+      }
+      nestedBranches.push({
+        key: branchKey,
+        conditionText: condText,
+        parentParamId: node.param.id,
+        depth: child.depth,
+        items: branchItems,
+      });
+    }
+    return {
+      kind: 'param',
+      node,
+      nestedBranches,
+    };
+  };
+
+  const result: ParameterDisplayItem[] = [];
+  while (cursor < nodes.length) {
+    const first = nodes[cursor];
+    if (first.depth > 0 && !first.immediateParentId && first.conditionText) {
+      const condText = first.conditionText;
+      const baseDepth = first.depth;
+      const branchKey = `ext::${condText}::${cursor}`;
+      const branchItems: ParameterDisplayItem[] = [];
+      while (
+        cursor < nodes.length &&
+        nodes[cursor].depth === baseDepth &&
+        !nodes[cursor].immediateParentId &&
+        nodes[cursor].conditionText === condText
+      ) {
+        const cur = nodes[cursor++];
+        branchItems.push(parseParamNode(cur));
+      }
+      result.push({
+        kind: 'branch',
+        branch: {
+          key: branchKey,
+          conditionText: condText,
+          depth: baseDepth,
+          items: branchItems,
+        },
+      });
+    } else {
+      cursor += 1;
+      result.push(parseParamNode(first));
+    }
+  }
+
+  return result;
+}
+
 export interface FunctionActivationStep {
   paramId: string;
   paramLabel: string;
@@ -589,6 +791,47 @@ function resolveConditionTargetOption(
   return null;
 }
 
+function collectActivationStepsRecursive(
+  targetConditions: ParamCondition[] | undefined,
+  paramById: Map<string, DeviceParameter>,
+  simulatedMap: Map<string, string | number | boolean>,
+  steps: FunctionActivationStep[],
+  visiting = new Set<string>()
+): boolean {
+  if (!targetConditions || targetConditions.length === 0) return true;
+  for (const cond of targetConditions) {
+    const parent = paramById.get(cond.paramId);
+    if (!parent) return false;
+    if (visiting.has(parent.id)) continue;
+    visiting.add(parent.id);
+    if (parent.visibleWhen && parent.visibleWhen.length > 0) {
+      const ancestorsOk = collectActivationStepsRecursive(
+        parent.visibleWhen,
+        paramById,
+        simulatedMap,
+        steps,
+        visiting
+      );
+      if (!ancestorsOk) return false;
+    }
+    if (!evaluateEtsWhenTest(simulatedMap.get(cond.paramId), cond.test, cond.siblingTests)) {
+      const resolved = resolveConditionTargetOption(parent, cond);
+      if (!resolved) return false;
+      simulatedMap.set(parent.id, resolved.value);
+      const existingIdx = steps.findIndex((s) => s.paramId === parent.id);
+      const step: FunctionActivationStep = {
+        paramId: parent.id,
+        paramLabel: parent.label,
+        targetValue: resolved.value,
+        targetValueLabel: resolved.label,
+      };
+      if (existingIdx >= 0) steps[existingIdx] = step;
+      else steps.push(step);
+    }
+  }
+  return true;
+}
+
 /**
  * Finds parameters, dropdown options, and hidden conditional branches matching a search query
  * (e.g. "Rollladen", "Licht", "Dimmen", "Farbsteuerung", "Szene") and returns activation paths.
@@ -628,23 +871,8 @@ export function findFunctionSuggestions(
 
       const simulatedMap = new Map(valueMap);
       const steps: FunctionActivationStep[] = [];
-      for (const cond of p.visibleWhen ?? []) {
-        if (evaluateEtsWhenTest(simulatedMap.get(cond.paramId), cond.test, cond.siblingTests)) {
-          continue;
-        }
-        const parent = paramById.get(cond.paramId);
-        if (!parent) continue;
-        const resolved = resolveConditionTargetOption(parent, cond);
-        if (resolved) {
-          simulatedMap.set(parent.id, resolved.value);
-          steps.push({
-            paramId: parent.id,
-            paramLabel: parent.label,
-            targetValue: resolved.value,
-            targetValueLabel: resolved.label,
-          });
-        }
-      }
+      const chainOk = collectActivationStepsRecursive(p.visibleWhen, paramById, simulatedMap, steps);
+      if (!chainOk) continue;
 
       const isAlreadySelected =
         visibleParamIds.has(p.id) && String(p.value) === String(opt.value);
@@ -706,29 +934,14 @@ export function findFunctionSuggestions(
     }`;
     if (!matchesQuery(hay)) continue;
 
+    const simulatedMap = new Map(valueMap);
     const steps: FunctionActivationStep[] = [];
-    let validPath = true;
-    for (const cond of p.visibleWhen ?? []) {
-      const parent = paramById.get(cond.paramId);
-      if (!parent) {
-        validPath = false;
-        break;
-      }
-      if (evaluateEtsWhenTest(valueMap.get(cond.paramId), cond.test, cond.siblingTests)) {
-        continue;
-      }
-      const resolved = resolveConditionTargetOption(parent, cond);
-      if (!resolved) {
-        validPath = false;
-        break;
-      }
-      steps.push({
-        paramId: parent.id,
-        paramLabel: parent.label,
-        targetValue: resolved.value,
-        targetValueLabel: resolved.label,
-      });
-    }
+    const validPath = collectActivationStepsRecursive(
+      p.visibleWhen,
+      paramById,
+      simulatedMap,
+      steps
+    );
     if (!validPath || steps.length === 0) continue;
 
     const lastStep = steps[steps.length - 1];

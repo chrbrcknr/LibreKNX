@@ -18,8 +18,9 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { KNX_CATALOG } from '../utils/starterData';
 import { formatPhysicalAddress } from '../utils/knxDpt';
+import { formatSpaceWithFloor } from '../core/projectCommands';
+import { suggestCatalogMatches } from '../core/catalogMatching';
 import { isGenericDeviceName } from '../utils/parameterConditions';
 import { CatalogItem, KnxProject } from '../types/knx';
 import {
@@ -201,24 +202,44 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
     }
   };
 
+  const combinedCatalog = customCatalog;
+  const targetBindDevice =
+    targetMode === 'bind' && targetDeviceId
+      ? project.devices.find((d) => d.id === targetDeviceId) ?? null
+      : null;
+
+  const suggestedMatchesById = useMemo(() => {
+    const map = new Map<string, { score: number; reason: string }>();
+    if (!targetBindDevice) return map;
+    for (const s of suggestCatalogMatches(targetBindDevice, combinedCatalog, 12)) {
+      map.set(s.item.id, { score: s.score, reason: s.reason });
+    }
+    return map;
+  }, [targetBindDevice, combinedCatalog]);
+
   if (!isOpen) return null;
 
   const customIds = new Set(customCatalog.map((c) => c.id));
-  const combinedCatalog = [...customCatalog, ...KNX_CATALOG];
 
   const categories = ['ALL', ...Array.from(new Set(combinedCatalog.map((c) => c.category)))];
   const rooms = project.spaces.filter((s) => s.type === 'Room' || s.type === 'DistributionBoard');
   const q = searchTerm.trim().toLowerCase();
-  const filtered = combinedCatalog.filter((item) => {
-    const matchesCat = categoryFilter === 'ALL' ? true : item.category === categoryFilter;
-    const matchesQuery =
-      !q ||
-      item.name.toLowerCase().includes(q) ||
-      item.manufacturer.toLowerCase().includes(q) ||
-      item.orderNumber.toLowerCase().includes(q) ||
-      item.description.toLowerCase().includes(q);
-    return matchesCat && matchesQuery;
-  });
+  const filtered = combinedCatalog
+    .filter((item) => {
+      const matchesCat = categoryFilter === 'ALL' ? true : item.category === categoryFilter;
+      const matchesQuery =
+        !q ||
+        item.name.toLowerCase().includes(q) ||
+        item.manufacturer.toLowerCase().includes(q) ||
+        item.orderNumber.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q);
+      return matchesCat && matchesQuery;
+    })
+    .sort((a, b) => {
+      const sa = suggestedMatchesById.get(a.id)?.score ?? 0;
+      const sb = suggestedMatchesById.get(b.id)?.score ?? 0;
+      return sb - sa;
+    });
 
   const selectedLine = project.lines.find((l) => l.id === selectedLineId) ?? project.lines[0];
   const selectedArea = project.areas.find((a) => a.id === selectedLine?.areaId) ?? project.areas[0];
@@ -774,7 +795,7 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
                   <option value="">Ohne Raumzuweisung</option>
                   {rooms.map((rm) => (
                     <option key={rm.id} value={rm.id}>
-                      {rm.name}
+                      {formatSpaceWithFloor(rm.id, project.spaces)}
                     </option>
                   ))}
                 </select>
@@ -817,12 +838,22 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
         {/* Catalog Rows */}
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
           {filtered.length === 0 ? (
-            <div className="px-5 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-              Keine passenden Produkte im Katalog gefunden.
+            <div className="px-5 py-10 text-center text-xs text-slate-500 dark:text-slate-400 space-y-1.5">
+              <div className="font-semibold text-slate-700 dark:text-slate-200">
+                {combinedCatalog.length === 0
+                  ? 'Noch keine Produktdatenbank geladen'
+                  : 'Keine passenden Produkte im Katalog gefunden.'}
+              </div>
+              {combinedCatalog.length === 0 && (
+                <p className="max-w-md mx-auto">
+                  Importiere oben eigene <span className="font-mono">.knxprod</span>- / Hersteller-XML-Dateien, lade OpenKNX-Releases von GitHub oder stelle ein JSON-Katalog-Backup wieder her.
+                </p>
+              )}
             </div>
           ) : (
             filtered.map((item) => {
               const isImported = customIds.has(item.id);
+              const matchInfo = suggestedMatchesById.get(item.id);
               return (
                 <div
                   key={item.id}
@@ -841,7 +872,13 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
                       {item.defaultParameters.length} Parameter
                       {' · '}
                       {item.defaultComObjects.length} KOs
-                      {isImported ? ' · Lokal importiert' : ''}
+                      {matchInfo ? (
+                        <span className="text-sky-700 dark:text-sky-400 font-semibold">
+                          {' · Vorschlag ('}
+                          {matchInfo.reason}
+                          {')'}
+                        </span>
+                      ) : null}
                       {item.memoryMap ? (
                         <span className="text-emerald-700 dark:text-emerald-400 font-medium">
                           {' · Bus-Memory ✓'}

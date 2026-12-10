@@ -66,6 +66,7 @@ export interface DeviceParameter {
   section?: string;
   subSection?: string;
   menuPath?: string[];
+  readOnly?: boolean;
   visibleWhen?: ParamCondition[];
 }
 

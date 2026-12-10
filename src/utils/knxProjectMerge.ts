@@ -228,6 +228,17 @@ export function mergeKnxProjects(
     return created;
   };
 
+  const primary = validSources[0].project;
+  const mergedName =
+    options.mergedName?.trim() ||
+    (validSources.length > 1
+      ? `${primary.name} (Zusammengeführt)`
+      : primary.name);
+  const mergedProjectNumber =
+    options.mergedProjectNumber?.trim() || `${primary.projectNumber || 'KNX'}-MRG`;
+
+  let canonicalRootBuilding: BuildingSpace | null = null;
+
   validSources.forEach((src, srcIdx) => {
     const proj = src.project;
     const sourcePrefix = `M${srcIdx + 1}`;
@@ -285,11 +296,37 @@ export function mergeKnxProjects(
       }
     }
 
-    // 3. Merge BuildingSpaces deduplicated by parent + type + normalized name
+    // 3. Merge BuildingSpaces: unify all root Building nodes across merged sub-projects into ONE Building,
+    // and deduplicate child spaces (Floors, Rooms, DistributionBoards) by mappedParent + type + normalized name.
     const sourceSpaceIdToMergedId = new Map<string, string>();
     const orderedSpaces = resolveSpaceTopoOrder(proj.spaces ?? []);
     for (const sp of orderedSpaces) {
-      const mappedParent = sp.parentId ? (sourceSpaceIdToMergedId.get(sp.parentId) ?? null) : null;
+      const hasParent = Boolean(sp.parentId && sp.parentId.trim() !== '');
+      const isRootBuilding = !hasParent && sp.type === 'Building';
+
+      if (isRootBuilding && validSources.length > 1) {
+        if (canonicalRootBuilding) {
+          spacesMerged += 1;
+          sourceSpaceIdToMergedId.set(sp.id, canonicalRootBuilding.id);
+          continue;
+        }
+        const safeSpId = mergedSpaces.some((s) => s.id === sp.id)
+          ? `${sourcePrefix}-${sp.id}`
+          : sp.id;
+        const unifiedBuilding: BuildingSpace = {
+          ...sp,
+          id: safeSpId,
+          name: options.mergedName?.trim() || sp.name || mergedName,
+          parentId: null,
+        };
+        canonicalRootBuilding = unifiedBuilding;
+        spaceByNaturalKey.set(`ROOT::Building::${unifiedBuilding.name.trim().toLowerCase()}`, unifiedBuilding);
+        mergedSpaces.push(unifiedBuilding);
+        sourceSpaceIdToMergedId.set(sp.id, unifiedBuilding.id);
+        continue;
+      }
+
+      const mappedParent = hasParent && sp.parentId ? (sourceSpaceIdToMergedId.get(sp.parentId) ?? null) : null;
       const natKey = `${mappedParent ?? 'ROOT'}::${sp.type}::${sp.name.trim().toLowerCase()}`;
       const existingSp = spaceByNaturalKey.get(natKey);
       if (existingSp) {
@@ -497,15 +534,6 @@ export function mergeKnxProjects(
       a.deviceAddress - b.deviceAddress
   );
   mergedGroupAddresses.sort((a, b) => a.main - b.main || a.middle - b.middle || a.sub - b.sub);
-
-  const primary = validSources[0].project;
-  const mergedName =
-    options.mergedName?.trim() ||
-    (validSources.length > 1
-      ? `${primary.name} (Zusammengeführt)`
-      : primary.name);
-  const mergedProjectNumber =
-    options.mergedProjectNumber?.trim() || `${primary.projectNumber || 'KNX'}-MRG`;
 
   const mergedProject: KnxProject = {
     id: `P-MRG-${Date.now().toString(16).toUpperCase()}`,

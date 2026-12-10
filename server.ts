@@ -45,7 +45,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
     ok: true,
     runtime: 'standalone-server',
     name: 'LibreKNX Standalone Server',
-    version: '0.2.0',
+    version: '0.2.3',
     gateway: gateway.getStatus(),
   });
 });

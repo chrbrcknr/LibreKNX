@@ -5,10 +5,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   Download,
   Link2,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   RotateCcw,
   Terminal,
@@ -24,6 +28,7 @@ import {
   KnxProject,
 } from '../types/knx';
 import { checkDptCompatibility, formatPhysicalAddress } from '../utils/knxDpt';
+import { formatSpaceWithFloor } from '../core/projectCommands';
 import {
   CommissioningPlan,
   copyCompatibleParameters,
@@ -33,11 +38,18 @@ import {
 } from '../utils/knxCommissioning';
 import {
   buildClusterParameterTree,
+  buildParameterMenuTree,
   describeConditions,
   findFunctionSuggestions,
+  formatRelativeSubSection,
   FunctionActivationSuggestion,
   getVisibleComObjects,
   getVisibleParameters,
+  groupClusterNodesForDisplay,
+  normalizeParameterMenuPath,
+  ParameterDisplayBranch,
+  ParameterDisplayItem,
+  ParameterMenuTreeNode,
 } from '../utils/parameterConditions';
 import { useResizableColumns } from '../hooks/useResizableColumns';
 import { ParameterControl } from './ParameterControl';
@@ -98,7 +110,11 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
   const [copiedBlock, setCopiedBlock] = useState<'linux' | 'ha' | null>(null);
   const [lastExecutedPlan, setLastExecutedPlan] = useState<CommissioningPlan | null>(null);
   const [paramMenuPathFilter, setParamMenuPathFilter] = useState<string[]>([]);
-  const [collapsedParamSections, setCollapsedParamSections] = useState<Record<string, boolean>>({});
+  const [menuNodeExpanded, setMenuNodeExpanded] = useState<Record<string, boolean>>({});
+  const [menuFilterQuery, setMenuFilterQuery] = useState<string>('');
+  const [collapsedSubBlocks, setCollapsedSubBlocks] = useState<Record<string, boolean>>({});
+  const [collapsedBranches, setCollapsedBranches] = useState<Record<string, boolean>>({});
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [highlightChanges, setHighlightChanges] = useState<boolean>(true);
   const [koSectionFilter, setKoSectionFilter] = useState<string>('ALL');
   const [paramSearch, setParamSearch] = useState<string>('');
@@ -106,11 +122,11 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('libreknx_param_sidebar_w_v1'));
-      if (Number.isFinite(saved) && saved >= 220 && saved <= 440) return saved;
+      if (Number.isFinite(saved) && saved >= 210 && saved <= 420) return saved;
     } catch {
       // Ignore
     }
-    return 288;
+    return 256;
   });
 
   const handleSidebarResize = (next: number) => {
@@ -201,29 +217,11 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
     ? Math.max(0, activeDevice.comObjects.length - visibleComObjects.length)
     : 0;
 
-  const getNormalizedMenuPath = (p: {
-    section?: string;
-    subSection?: string;
-    menuPath?: string[];
-  }): string[] => {
-    if (p.menuPath && p.menuPath.length > 0) {
-      return p.menuPath.map((s) => s.trim()).filter(Boolean);
-    }
-    const sec = p.section?.trim() || 'Allgemein';
-    const rawSub = p.subSection?.trim() || '';
-    if (!rawSub) return [sec];
-    const firstSub = rawSub
-      .split(' · ')
-      .map((s) => s.trim())
-      .filter(Boolean)[0];
-    return firstSub && firstSub !== sec ? [sec, firstSub] : [sec];
-  };
-
   const parameterSections = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
     for (const p of visibleParameters) {
-      const sec = getNormalizedMenuPath(p)[0];
+      const sec = normalizeParameterMenuPath(p)[0];
       if (sec && !seen.has(sec)) {
         seen.add(sec);
         list.push(sec);
@@ -232,46 +230,29 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
     return list;
   }, [visibleParameters]);
 
-  interface MenuTreeNode {
-    name: string;
-    key: string;
-    path: string[];
-    count: number;
-    children: MenuTreeNode[];
-  }
+  const parameterMenuTree = useMemo(
+    () => buildParameterMenuTree(visibleParameters),
+    [visibleParameters]
+  );
 
-  const parameterMenuTree = useMemo((): MenuTreeNode[] => {
-    if (visibleParameters.length === 0) return [];
-    const rootNodes: MenuTreeNode[] = [];
-    const nodeByKey = new Map<string, MenuTreeNode>();
+  const totalMenuTreeNodes = useMemo(() => {
+    const countNodes = (nodes: ParameterMenuTreeNode[]): number =>
+      nodes.reduce((sum, n) => sum + 1 + countNodes(n.children), 0);
+    return countNodes(parameterMenuTree);
+  }, [parameterMenuTree]);
 
-    for (const p of visibleParameters) {
-      const path = getNormalizedMenuPath(p);
-      let parentChildren = rootNodes;
-      let prefix: string[] = [];
-
-      for (const segment of path) {
-        prefix = [...prefix, segment];
-        const key = prefix.join('::');
-        let node = nodeByKey.get(key);
-        if (!node) {
-          node = {
-            name: segment,
-            key,
-            path: prefix,
-            count: 0,
-            children: [],
-          };
-          nodeByKey.set(key, node);
-          parentChildren.push(node);
-        }
-        node.count += 1;
-        parentChildren = node.children;
-      }
+  const activeMenuTreeNode = useMemo((): ParameterMenuTreeNode | null => {
+    if (paramMenuPathFilter.length === 0) return null;
+    let currentList = parameterMenuTree;
+    let found: ParameterMenuTreeNode | null = null;
+    for (const seg of paramMenuPathFilter) {
+      const match = currentList.find((n) => n.name === seg) ?? null;
+      if (!match) return null;
+      found = match;
+      currentList = match.children;
     }
-
-    return rootNodes;
-  }, [visibleParameters]);
+    return found;
+  }, [parameterMenuTree, paramMenuPathFilter]);
 
   const isParamModified = (p: DeviceParameter): boolean => {
     if (p.defaultValue === undefined) return false;
@@ -291,7 +272,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
 
   useEffect(() => {
     const firstParam = activeDevice?.parameters[0];
-    const firstSec = firstParam ? getNormalizedMenuPath(firstParam)[0] : '';
+    const firstSec = firstParam ? normalizeParameterMenuPath(firstParam)[0] : '';
     const hasNestedMenus =
       (activeDevice?.parameters.length ?? 0) > 8 ||
       (activeDevice?.parameters.some(
@@ -299,7 +280,10 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
       ) ??
         false);
     setParamMenuPathFilter(hasNestedMenus && firstSec ? [firstSec] : []);
-    setCollapsedParamSections({});
+    setMenuNodeExpanded({});
+    setMenuFilterQuery('');
+    setCollapsedSubBlocks({});
+    setCollapsedBranches({});
     setKoSectionFilter('ALL');
     setParamSearch('');
     setQuickFunctionKey(null);
@@ -321,13 +305,13 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
   useEffect(() => {
     if (paramMenuPathFilter.length === 0) return;
     const existsInVisible = visibleParameters.some((p) => {
-      const path = getNormalizedMenuPath(p);
+      const path = normalizeParameterMenuPath(p);
       return paramMenuPathFilter.every((seg, idx) => path[idx] === seg);
     });
     if (!existsInVisible) {
       if (
         paramMenuPathFilter.length > 1 &&
-        visibleParameters.some((p) => getNormalizedMenuPath(p)[0] === paramMenuPathFilter[0])
+        visibleParameters.some((p) => normalizeParameterMenuPath(p)[0] === paramMenuPathFilter[0])
       ) {
         setParamMenuPathFilter([paramMenuPathFilter[0]]);
       } else {
@@ -356,7 +340,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
     return visibleParameters.filter((p) => {
       // When searching, search across all sections so matches in other menus are immediately visible
       if (qTokens.length === 0 && paramMenuPathFilter.length > 0) {
-        const path = getNormalizedMenuPath(p);
+        const path = normalizeParameterMenuPath(p);
         if (!paramMenuPathFilter.every((seg, idx) => path[idx] === seg)) {
           return false;
         }
@@ -438,10 +422,22 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
         }
       }
 
-      const subClusters = Array.from(subMap.entries()).map(([subSection, subItems]) => ({
-        subSection,
-        nodes: buildClusterParameterTree(subItems, allParams, visibleComObjects, allComObjects),
-      }));
+      const subClusters = Array.from(subMap.entries()).map(([subSection, subItems]) => {
+        const nodes = buildClusterParameterTree(
+          subItems,
+          allParams,
+          visibleComObjects,
+          allComObjects
+        );
+        return {
+          subSection,
+          displaySubSection: q
+            ? subSection
+            : formatRelativeSubSection(subSection, paramMenuPathFilter, section),
+          nodes,
+          displayItems: groupClusterNodesForDisplay(nodes),
+        };
+      });
 
       let clusterCos =
         section && hasNamedSections
@@ -449,15 +445,13 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
           : visibleComObjects;
 
       if (!q && paramMenuPathFilter.length > 1 && section === paramMenuPathFilter[0] && clusterCos.length > 0) {
-        const subFilter = paramMenuPathFilter[1];
-        const leafFilter = paramMenuPathFilter[2];
+        const filterSegs = paramMenuPathFilter.slice(1).map((s) => s.toLowerCase());
         const subCos = clusterCos.filter((co) => {
-          const coSubParts = (co.subSection?.trim() || '').split(' · ').map((s) => s.trim());
-          if (coSubParts[0] !== subFilter) return false;
-          if (leafFilter && coSubParts[1] && coSubParts[1] !== leafFilter) {
-            return false;
-          }
-          return true;
+          const coSubParts = (co.subSection?.trim() || '')
+            .split(' · ')
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          return filterSegs.every((seg, i) => coSubParts[i] === seg);
         });
         if (subCos.length > 0) {
           clusterCos = subCos;
@@ -478,7 +472,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
 
     const groups = new Map<string, DeviceParameter[]>();
     for (const p of filteredVisibleParameters) {
-      const sec = getNormalizedMenuPath(p)[0] || 'Allgemein';
+      const sec = normalizeParameterMenuPath(p)[0] || 'Allgemein';
       const bucket = groups.get(sec);
       if (bucket) {
         bucket.push(p);
@@ -554,9 +548,9 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
     if (targetPath.length > 0) {
       const updates: Record<string, boolean> = {};
       for (let i = 0; i < targetPath.length; i++) {
-        updates[targetPath.slice(0, i + 1).join('::')] = false;
+        updates[targetPath.slice(0, i + 1).join('::')] = true;
       }
-      setCollapsedParamSections((prev) => ({ ...prev, ...updates }));
+      setMenuNodeExpanded((prev) => ({ ...prev, ...updates }));
     }
     setParamSearch('');
     setQuickFunctionKey(null);
@@ -712,45 +706,58 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
   return (
     <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
       {/* Left Device Sidebar */}
-      <aside
-        aria-label="Komponentenauswahl zur Parametrierung"
-        style={sidebarStyle}
-        className="w-full lg:w-[var(--param-sidebar-w)] shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 flex flex-col max-h-72 lg:max-h-none overflow-hidden"
-      >
-        <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Komponenten ({project.devices.length})
-            </h2>
-            <div className="flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded">
-              <button
-                type="button"
-                onClick={() => setSidebarFilter('all')}
-                className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap ${
-                  sidebarFilter === 'all'
-                    ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Alle
-              </button>
-              <button
-                type="button"
-                onClick={() => setSidebarFilter('pending')}
-                className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap ${
-                  sidebarFilter === 'pending'
-                    ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white'
-                    : 'text-slate-600 dark:text-slate-400'
-                }`}
-              >
-                Offen
-              </button>
-            </div>
-          </div>
-          <div>
-            <label htmlFor="param-device-filter" className="sr-only">
-              Gerät suchen
-            </label>
+      {!isSidebarCollapsed && (
+        <>
+          <aside
+            aria-label="Komponentenauswahl zur Parametrierung"
+            style={sidebarStyle}
+            className="w-full lg:w-[var(--param-sidebar-w)] shrink-0 bg-white dark:bg-slate-900 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 flex flex-col max-h-64 lg:max-h-none overflow-hidden"
+          >
+            <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">
+                  Komponenten ({project.devices.length})
+                </h2>
+                <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded">
+                    <button
+                      type="button"
+                      onClick={() => setSidebarFilter('all')}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap ${
+                        sidebarFilter === 'all'
+                          ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Alle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSidebarFilter('pending')}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap ${
+                        sidebarFilter === 'pending'
+                          ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Offen
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsSidebarCollapsed(true)}
+                    title="Komponentenliste einklappen (mehr Platz für Parameter)"
+                    aria-label="Komponentenliste einklappen"
+                    className="hidden lg:inline-flex p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <PanelLeftClose className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label htmlFor="param-device-filter" className="sr-only">
+                  Gerät suchen
+                </label>
             <input
               id="param-device-filter"
               type="search"
@@ -819,20 +826,22 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
             })
           )}
         </div>
-      </aside>
+          </aside>
 
-      <ResizableSplitHandle
-        label="Breite der Komponentenliste anpassen"
-        width={sidebarWidth}
-        defaultWidth={288}
-        minWidth={220}
-        maxWidth={440}
-        side="left"
-        onResize={handleSidebarResize}
-      />
+          <ResizableSplitHandle
+            label="Breite der Komponentenliste anpassen"
+            width={sidebarWidth}
+            defaultWidth={256}
+            minWidth={210}
+            maxWidth={420}
+            side="left"
+            onResize={handleSidebarResize}
+          />
+        </>
+      )}
 
       {/* Main Parameterization & Commissioning Canvas */}
-      <main className="flex-1 overflow-y-auto p-6 space-y-6 bg-slate-50 dark:bg-slate-950">
+      <main className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 bg-slate-50 dark:bg-slate-950">
         {!activeDevice ? (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-8 text-center max-w-lg mx-auto">
             <h1 className="text-base font-semibold text-slate-900 dark:text-slate-100 mb-1">
@@ -849,6 +858,16 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    {isSidebarCollapsed && (
+                      <button
+                        type="button"
+                        onClick={() => setIsSidebarCollapsed(false)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded border border-slate-200 dark:border-slate-700"
+                      >
+                        <PanelLeftOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                        Komponenten ({project.devices.length})
+                      </button>
+                    )}
                     <span
                       title="Physikalische Adresse (Hardware: Bereich.Linie.Gerät)"
                       className="font-mono font-semibold text-indigo-700 dark:text-indigo-400"
@@ -868,10 +887,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                     {activeDevice.roomId && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span>
-                          {project.spaces.find((s) => s.id === activeDevice.roomId)?.name ??
-                            'Zugewiesen'}
-                        </span>
+                        <span>{formatSpaceWithFloor(activeDevice.roomId, project.spaces)}</span>
                       </>
                     )}
                   </div>
@@ -883,7 +899,7 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
                   <button
                     type="button"
                     onClick={handleResetParameters}
@@ -902,12 +918,23 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={() => handleExecuteProgramming('partial')}
+                    disabled={errorIssues.length > 0}
+                    title="Nur geänderte Parameter & GAs auf den Bus laden"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-800 dark:text-slate-100 rounded-md whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-sky-700 dark:text-sky-400" aria-hidden="true" />
+                    Download (Teil)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => handleExecuteProgramming('full')}
                     disabled={errorIssues.length > 0}
+                    title="Vollständigen Download (PA, Parameter & GAs) auf das Gerät ausführen"
                     className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-md whitespace-nowrap"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    Komponente programmieren
+                    Download
                   </button>
                 </div>
               </div>
@@ -1280,139 +1307,324 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                     <div className="flex flex-col lg:flex-row items-start gap-4">
                       {/* ETS-Style Left Recursive Function & Channel Tree */}
                       {(parameterMenuTree.length > 1 ||
-                        (parameterMenuTree[0]?.children.length ?? 0) > 0) && (
-                        <nav
-                          aria-label="Funktionsmenü der Komponente"
-                          className="w-full lg:w-56 xl:w-64 shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
-                        >
-                          <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/40 flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                              Funktionsmenü
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setParamMenuPathFilter([]);
-                                setParamSearch('');
-                                setQuickFunctionKey(null);
-                              }}
-                              aria-pressed={paramMenuPathFilter.length === 0 && !paramSearch.trim()}
-                              className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap shrink-0 tabular-nums transition-colors ${
-                                paramMenuPathFilter.length === 0 && !paramSearch.trim()
-                                  ? 'bg-sky-700 text-white dark:bg-sky-600'
-                                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
-                              }`}
-                            >
-                              Alle ({visibleParameters.length})
-                            </button>
-                          </div>
+                        (parameterMenuTree[0]?.children.length ?? 0) > 0) && (() => {
+                        const menuFilterLower = menuFilterQuery.trim().toLowerCase();
+                        const nodeMatchesFilter = (node: ParameterMenuTreeNode): boolean => {
+                          if (!menuFilterLower) return true;
+                          if (node.name.toLowerCase().includes(menuFilterLower)) return true;
+                          return node.children.some((c) => nodeMatchesFilter(c));
+                        };
+                        const allParentKeys: string[] = [];
+                        const collectParentKeys = (nodes: ParameterMenuTreeNode[]) => {
+                          for (const n of nodes) {
+                            if (n.children.length > 0) {
+                              allParentKeys.push(n.key);
+                              collectParentKeys(n.children);
+                            }
+                          }
+                        };
+                        collectParentKeys(parameterMenuTree);
 
-                          <ul className="p-1.5 space-y-0.5 max-h-[34rem] lg:max-h-[calc(100vh-20rem)] overflow-y-auto">
-                            {(() => {
-                              const renderMenuNode = (node: MenuTreeNode, level: number) => {
-                                const hasChildren = node.children.length > 0;
-                                const isCollapsed = Boolean(collapsedParamSections[node.key]);
-                                const isExactMatch =
-                                  !paramSearch.trim() &&
-                                  paramMenuPathFilter.length === node.path.length &&
-                                  node.path.every((seg, i) => paramMenuPathFilter[i] === seg);
-                                const isAncestorMatch =
-                                  !paramSearch.trim() &&
-                                  paramMenuPathFilter.length > node.path.length &&
-                                  node.path.every((seg, i) => paramMenuPathFilter[i] === seg);
+                        const isMenuNodeOpen = (node: ParameterMenuTreeNode, level: number): boolean => {
+                          if (menuFilterLower) return true;
+                          const explicit = menuNodeExpanded[node.key];
+                          if (explicit !== undefined) return explicit;
+                          const onActivePath =
+                            !paramSearch.trim() &&
+                            paramMenuPathFilter.length >= node.path.length &&
+                            node.path.every((seg, i) => paramMenuPathFilter[i] === seg);
+                          if (onActivePath) return true;
+                          return level === 0 && totalMenuTreeNodes <= 14;
+                        };
 
-                                return (
-                                  <li key={node.key}>
-                                    <div
-                                      className={`flex items-center gap-0.5 rounded-md transition-colors ${
-                                        isExactMatch
-                                          ? level === 0
-                                            ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-900 dark:text-sky-100'
-                                            : 'bg-sky-700 text-white dark:bg-sky-600'
-                                          : isAncestorMatch
-                                          ? 'bg-slate-100/80 dark:bg-slate-800/60 text-slate-900 dark:text-slate-100'
-                                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                                      }`}
-                                    >
-                                      {hasChildren ? (
-                                        <button
-                                          type="button"
-                                          aria-label={`${node.name} ${isCollapsed ? 'aufklappen' : 'einklappen'}`}
-                                          aria-expanded={!isCollapsed}
-                                          onClick={() =>
-                                            setCollapsedParamSections((prev) => ({
-                                              ...prev,
-                                              [node.key]: !prev[node.key],
-                                            }))
-                                          }
-                                          className={`p-1.5 shrink-0 ${
-                                            isExactMatch && level > 0
-                                              ? 'text-sky-100 hover:text-white'
-                                              : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
-                                          }`}
-                                        >
-                                          {isCollapsed ? (
-                                            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-                                          ) : (
-                                            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
-                                          )}
-                                        </button>
-                                      ) : (
-                                        <span className="w-5 shrink-0" aria-hidden="true" />
-                                      )}
+                        const anyExpanded = allParentKeys.some((k) => {
+                          const node = (() => {
+                            const walk = (list: ParameterMenuTreeNode[]): ParameterMenuTreeNode | null => {
+                              for (const item of list) {
+                                if (item.key === k) return item;
+                                const sub = walk(item.children);
+                                if (sub) return sub;
+                              }
+                              return null;
+                            };
+                            return walk(parameterMenuTree);
+                          })();
+                          return node ? isMenuNodeOpen(node, node.path.length - 1) : false;
+                        });
 
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setParamSearch('');
-                                          setQuickFunctionKey(null);
-                                          setParamMenuPathFilter(node.path);
-                                          if (hasChildren && isCollapsed) {
-                                            setCollapsedParamSections((prev) => ({
-                                              ...prev,
-                                              [node.key]: false,
-                                            }));
-                                          }
-                                        }}
-                                        aria-current={isExactMatch ? 'page' : undefined}
-                                        className={`flex-1 min-w-0 py-1.5 pr-2.5 text-left flex items-center justify-between gap-2 ${
-                                          level >= 2 ? 'text-[11px]' : 'text-xs'
-                                        } ${
-                                          isExactMatch || isAncestorMatch
-                                            ? 'font-semibold'
-                                            : 'font-medium'
-                                        }`}
-                                      >
-                                        <span className="truncate">{node.name}</span>
-                                        <span
-                                          className={`text-[11px] font-mono tabular-nums shrink-0 ${
-                                            isExactMatch && level > 0
-                                              ? 'text-sky-100'
-                                              : 'text-slate-400 dark:text-slate-500'
-                                          }`}
-                                        >
-                                          {node.count}
-                                        </span>
-                                      </button>
-                                    </div>
+                        const renderMenuNode = (node: ParameterMenuTreeNode, level: number) => {
+                          if (!nodeMatchesFilter(node)) return null;
+                          const hasChildren = node.children.length > 0;
+                          const isOpen = isMenuNodeOpen(node, level);
+                          const isExactMatch =
+                            !paramSearch.trim() &&
+                            paramMenuPathFilter.length === node.path.length &&
+                            node.path.every((seg, i) => paramMenuPathFilter[i] === seg);
+                          const isAncestorMatch =
+                            !paramSearch.trim() &&
+                            paramMenuPathFilter.length > node.path.length &&
+                            node.path.every((seg, i) => paramMenuPathFilter[i] === seg);
+                          // Cap horizontal indent cleanly so depth 4-6 stays legible and never truncates into 4 chars
+                          const indentPx = 6 + Math.min(level, 3) * 12;
 
-                                    {hasChildren && !isCollapsed && (
-                                      <ul className="mt-0.5 ml-4 pl-2 border-l border-slate-200 dark:border-slate-800 space-y-0.5">
-                                        {node.children.map((ch) => renderMenuNode(ch, level + 1))}
-                                      </ul>
+                          return (
+                            <li key={node.key}>
+                              <div
+                                style={{ paddingLeft: `${indentPx}px` }}
+                                className={`flex items-center gap-1 pr-2 rounded-md transition-colors ${
+                                  isExactMatch
+                                    ? 'bg-sky-700 text-white dark:bg-sky-600'
+                                    : isAncestorMatch
+                                    ? 'bg-sky-50/80 dark:bg-sky-950/40 text-sky-900 dark:text-sky-100'
+                                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/50'
+                                }`}
+                              >
+                                {hasChildren ? (
+                                  <button
+                                    type="button"
+                                    aria-label={`${node.name} ${isOpen ? 'einklappen' : 'aufklappen'}`}
+                                    aria-expanded={isOpen}
+                                    onClick={() =>
+                                      setMenuNodeExpanded((prev) => ({
+                                        ...prev,
+                                        [node.key]: !isOpen,
+                                      }))
+                                    }
+                                    className={`p-1 shrink-0 rounded ${
+                                      isExactMatch
+                                        ? 'text-sky-100 hover:text-white hover:bg-sky-800/60'
+                                        : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                                    }`}
+                                  >
+                                    {isOpen ? (
+                                      <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                                    ) : (
+                                      <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
                                     )}
-                                  </li>
-                                );
-                              };
+                                  </button>
+                                ) : (
+                                  <span
+                                    className={`w-4 text-center shrink-0 text-[10px] select-none ${
+                                      isExactMatch
+                                        ? 'text-sky-200'
+                                        : 'text-slate-300 dark:text-slate-600'
+                                    }`}
+                                    aria-hidden="true"
+                                  >
+                                    ·
+                                  </span>
+                                )}
 
-                              return parameterMenuTree.map((rootNode) => renderMenuNode(rootNode, 0));
-                            })()}
-                          </ul>
-                        </nav>
-                      )}
+                                <button
+                                  type="button"
+                                  title={node.name}
+                                  onClick={() => {
+                                    setParamSearch('');
+                                    setQuickFunctionKey(null);
+                                    setParamMenuPathFilter(node.path);
+                                    if (hasChildren && !isOpen) {
+                                      setMenuNodeExpanded((prev) => ({
+                                        ...prev,
+                                        [node.key]: true,
+                                      }));
+                                    }
+                                  }}
+                                  aria-current={isExactMatch ? 'page' : undefined}
+                                  className={`flex-1 min-w-0 py-1.5 text-left flex items-center justify-between gap-2 ${
+                                    level === 0 ? 'text-xs' : 'text-[11px]'
+                                  } ${
+                                    isExactMatch || isAncestorMatch ? 'font-semibold' : 'font-medium'
+                                  }`}
+                                >
+                                  <span className="truncate leading-snug">{node.name}</span>
+                                  <span
+                                    className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                                      isExactMatch
+                                        ? 'text-sky-100'
+                                        : 'text-slate-400 dark:text-slate-500'
+                                    }`}
+                                  >
+                                    {node.count}
+                                  </span>
+                                </button>
+                              </div>
+
+                              {hasChildren && isOpen && (
+                                <ul className="mt-0.5 space-y-0.5">
+                                  {node.children.map((ch) => renderMenuNode(ch, level + 1))}
+                                </ul>
+                              )}
+                            </li>
+                          );
+                        };
+
+                        return (
+                          <nav
+                            aria-label="Funktionsmenü der Komponente"
+                            className="w-full lg:w-64 xl:w-72 shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
+                          >
+                            <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/40 flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                                Funktionsmenü
+                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {allParentKeys.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextState: Record<string, boolean> = {};
+                                      for (const k of allParentKeys) {
+                                        nextState[k] = !anyExpanded;
+                                      }
+                                      setMenuNodeExpanded(nextState);
+                                    }}
+                                    title={
+                                      anyExpanded
+                                        ? 'Alle Untermenüs einklappen'
+                                        : 'Alle Untermenüs aufklappen'
+                                    }
+                                    aria-label={
+                                      anyExpanded
+                                        ? 'Alle Untermenüs einklappen'
+                                        : 'Alle Untermenüs aufklappen'
+                                    }
+                                    className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded"
+                                  >
+                                    {anyExpanded ? (
+                                      <ChevronsDownUp className="w-3.5 h-3.5" aria-hidden="true" />
+                                    ) : (
+                                      <ChevronsUpDown className="w-3.5 h-3.5" aria-hidden="true" />
+                                    )}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setParamMenuPathFilter([]);
+                                    setParamSearch('');
+                                    setQuickFunctionKey(null);
+                                  }}
+                                  aria-pressed={paramMenuPathFilter.length === 0 && !paramSearch.trim()}
+                                  className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                                    paramMenuPathFilter.length === 0 && !paramSearch.trim()
+                                      ? 'bg-sky-700 text-white dark:bg-sky-600'
+                                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  Alle ({visibleParameters.length})
+                                </button>
+                              </div>
+                            </div>
+
+                            {totalMenuTreeNodes > 10 && (
+                              <div className="p-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/20">
+                                <label htmlFor="menu-tree-filter" className="sr-only">
+                                  Menüzweig filtern
+                                </label>
+                                <input
+                                  id="menu-tree-filter"
+                                  type="search"
+                                  value={menuFilterQuery}
+                                  onChange={(e) => setMenuFilterQuery(e.target.value)}
+                                  placeholder="Menüzweig filtern..."
+                                  className="w-full px-2.5 py-1 text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                            )}
+
+                            <ul className="p-1.5 space-y-0.5 max-h-[26rem] lg:max-h-[calc(100vh-19rem)] overflow-y-auto">
+                              {parameterMenuTree.map((rootNode) => renderMenuNode(rootNode, 0))}
+                            </ul>
+                          </nav>
+                        );
+                      })()}
 
                       {/* Center ETS Parameter Sheet */}
                       <div className="flex-1 min-w-0 w-full space-y-4">
+                        {/* Breadcrumb + Direct Sub-Channel Quick Navigation */}
+                        {!paramSearch.trim() && paramMenuPathFilter.length > 0 && (
+                          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-4 py-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <nav
+                                aria-label="Aktiver Parameterpfad"
+                                className="flex flex-wrap items-center gap-1.5 min-w-0"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setParamMenuPathFilter([])}
+                                  className="text-slate-500 dark:text-slate-400 hover:text-sky-700 dark:hover:text-sky-300 font-medium"
+                                >
+                                  Alle
+                                </button>
+                                {paramMenuPathFilter.map((seg, idx) => {
+                                  const subPath = paramMenuPathFilter.slice(0, idx + 1);
+                                  const isLast = idx === paramMenuPathFilter.length - 1;
+                                  return (
+                                    <React.Fragment key={subPath.join('::')}>
+                                      <span
+                                        aria-hidden="true"
+                                        className="text-slate-300 dark:text-slate-600"
+                                      >
+                                        /
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setParamMenuPathFilter(subPath)}
+                                        className={`truncate max-w-xs ${
+                                          isLast
+                                            ? 'font-semibold text-sky-700 dark:text-sky-300'
+                                            : 'font-medium text-slate-600 dark:text-slate-300 hover:text-sky-700 dark:hover:text-sky-300'
+                                        }`}
+                                      >
+                                        {seg}
+                                      </button>
+                                    </React.Fragment>
+                                  );
+                                })}
+                              </nav>
+                              {paramMenuPathFilter.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setParamMenuPathFilter(paramMenuPathFilter.slice(0, -1))
+                                  }
+                                  className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-sky-700 dark:hover:text-sky-300 whitespace-nowrap"
+                                >
+                                  ← Ebene höher
+                                </button>
+                              )}
+                            </div>
+
+                            {activeMenuTreeNode && activeMenuTreeNode.children.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-0.5">
+                                  Untermenüs:
+                                </span>
+                                {activeMenuTreeNode.children.map((ch) => (
+                                  <button
+                                    key={ch.key}
+                                    type="button"
+                                    onClick={() => {
+                                      setParamMenuPathFilter(ch.path);
+                                      setMenuNodeExpanded((prev) => ({
+                                        ...prev,
+                                        [activeMenuTreeNode.key]: true,
+                                        [ch.key]: true,
+                                      }));
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-slate-50 dark:bg-slate-950 hover:bg-sky-50 dark:hover:bg-sky-950/40 text-slate-700 dark:text-slate-200 hover:text-sky-800 dark:hover:text-sky-200 border border-slate-200 dark:border-slate-700 rounded-md transition-colors whitespace-nowrap tabular-nums"
+                                  >
+                                    <span>{ch.name}</span>
+                                    <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                                      {ch.count}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {paramSearch.trim() && functionSuggestions.length > 0 && (
                           <div className="bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 rounded-lg p-3.5 space-y-2.5">
                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1489,264 +1701,333 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                             </button>
                           </div>
                         ) : (
-                          <div className="space-y-5">
-                            {groupedParameters.map((group) => (
-                              <section
-                                key={group.section || 'default'}
-                                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
-                              >
-                                {group.section && (
-                                  <div className="px-4 py-3 bg-slate-50/80 dark:bg-slate-950/40 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                                    <div className="flex flex-wrap items-center gap-1.5 text-sm min-w-0">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setParamSearch('');
-                                          setQuickFunctionKey(null);
-                                          setParamMenuPathFilter([group.section]);
-                                        }}
-                                        className={`font-semibold transition-colors ${
-                                          !paramSearch.trim() && paramMenuPathFilter.length === 1
-                                            ? 'text-sky-700 dark:text-sky-300'
-                                            : 'text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-400'
-                                        }`}
-                                      >
-                                        {group.section}
-                                      </button>
-                                      {!paramSearch.trim() &&
-                                        paramMenuPathFilter[0] === group.section &&
-                                        paramMenuPathFilter.slice(1).map((seg, segIdx) => {
-                                          const crumbPath = paramMenuPathFilter.slice(0, segIdx + 2);
-                                          const isLast = crumbPath.length === paramMenuPathFilter.length;
-                                          return (
-                                            <React.Fragment key={crumbPath.join('::')}>
-                                              <span
-                                                aria-hidden="true"
-                                                className="text-slate-400 dark:text-slate-500"
-                                              >
-                                                ›
+                          <div className="space-y-4">
+                            {groupedParameters.map((group) => {
+                              const renderParamRow = (
+                                item: Extract<ParameterDisplayItem, { kind: 'param' }>,
+                                visualDepth: number,
+                                hideConditionCaption: boolean
+                              ): React.ReactNode => {
+                                const { node, nestedBranches } = item;
+                                const { param, conditionText } = node;
+                                const paramError = errorIssues.find(
+                                  (e) => e.parameterId === param.id
+                                );
+                                const modified = isParamModified(param);
+                                const showAmberRow = highlightChanges && modified;
+                                const isCustomParam = param.id.startsWith('P-CUSTOM-');
+                                const inputId = `full-param-${param.id}`;
+
+                                const depSummaryParts: string[] = [];
+                                if (node.activeDependentParamCount > 0) {
+                                  depSummaryParts.push(
+                                    `${node.activeDependentParamCount} aktiv`
+                                  );
+                                }
+                                if (node.activeDependentCoCount > 0) {
+                                  depSummaryParts.push(
+                                    `${node.activeDependentCoCount} ${
+                                      node.activeDependentCoCount === 1 ? 'KO' : 'KOs'
+                                    }`
+                                  );
+                                }
+
+                                return (
+                                  <div
+                                    key={param.id}
+                                    className={
+                                      showAmberRow
+                                        ? 'bg-amber-50/55 dark:bg-amber-950/20'
+                                        : 'bg-white dark:bg-slate-900'
+                                    }
+                                  >
+                                    {param.separatorInfo && (
+                                      <div className="px-4 py-2 bg-sky-50/60 dark:bg-sky-950/25 border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-700 dark:text-slate-300">
+                                        {param.separatorInfo}
+                                      </div>
+                                    )}
+                                    <div
+                                      className={`px-4 py-2.5 transition-colors ${
+                                        paramError ? 'bg-rose-50/60 dark:bg-rose-950/20' : ''
+                                      }`}
+                                    >
+                                      <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(210px,280px)_auto] items-center gap-2.5 md:gap-4">
+                                        <div className="min-w-0 space-y-0.5">
+                                          {!hideConditionCaption && conditionText && (
+                                            <div className="text-[11px] font-medium text-sky-700 dark:text-sky-400">
+                                              ↳ {conditionText}
+                                            </div>
+                                          )}
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <label
+                                              htmlFor={
+                                                param.uiHint === 'radio'
+                                                  ? `${inputId}-0`
+                                                  : inputId
+                                              }
+                                              title={`${param.name}${
+                                                param.type === 'number' &&
+                                                param.min !== undefined &&
+                                                param.max !== undefined
+                                                  ? ` (${param.min}–${param.max}${
+                                                      param.unit ? ` ${param.unit}` : ''
+                                                    })`
+                                                  : ''
+                                              }`}
+                                              className={`text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 leading-snug ${
+                                                nestedBranches.length > 0 ||
+                                                node.totalDependentParamCount > 0 ||
+                                                node.totalDependentCoCount > 0
+                                                  ? 'font-semibold'
+                                                  : 'font-medium'
+                                              }`}
+                                            >
+                                              {param.label}
+                                            </label>
+                                            {param.readOnly && (
+                                              <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
+                                                (nur Lesen)
                                               </span>
-                                              <button
-                                                type="button"
-                                                onClick={() => setParamMenuPathFilter(crumbPath)}
-                                                className={`font-semibold transition-colors ${
-                                                  isLast
-                                                    ? 'text-sky-700 dark:text-sky-300'
-                                                    : 'text-slate-700 dark:text-slate-200 hover:text-sky-700 dark:hover:text-sky-400'
-                                                }`}
-                                              >
-                                                {seg}
-                                              </button>
-                                            </React.Fragment>
-                                          );
-                                        })}
+                                            )}
+                                            {showAmberRow && (
+                                              <span className="px-1.5 py-0.5 rounded border border-amber-300/80 dark:border-amber-800 bg-amber-100/70 dark:bg-amber-900/40 text-[10px] font-semibold text-amber-900 dark:text-amber-200">
+                                                Geändert
+                                              </span>
+                                            )}
+                                          </div>
+                                          {depSummaryParts.length > 0 ? (
+                                            <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                              Unterparameter: {depSummaryParts.join(' · ')}
+                                            </div>
+                                          ) : (
+                                            (node.totalDependentParamCount > 0 ||
+                                              node.totalDependentCoCount > 0) && (
+                                              <div className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                                                Je nach Auswahl:{' '}
+                                                {node.totalDependentParamCount > 0 &&
+                                                  `${node.totalDependentParamCount} Unterparameter`}
+                                                {node.totalDependentParamCount > 0 &&
+                                                  node.totalDependentCoCount > 0 &&
+                                                  ' · '}
+                                                {node.totalDependentCoCount > 0 &&
+                                                  `${node.totalDependentCoCount} ${
+                                                    node.totalDependentCoCount === 1
+                                                      ? 'KO'
+                                                      : 'KOs'
+                                                  }`}
+                                              </div>
+                                            )
+                                          )}
+                                        </div>
+
+                                        <div className="min-w-0">
+                                          <ParameterControl
+                                            param={param}
+                                            inputId={inputId}
+                                            onChange={(val) =>
+                                              handleUpdateParameterValue(param.id, val)
+                                            }
+                                          />
+                                        </div>
+
+                                        <div className="flex items-center justify-end gap-1 md:w-8 shrink-0">
+                                          {modified && param.defaultValue !== undefined && !param.readOnly && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleUpdateParameterValue(
+                                                  param.id,
+                                                  param.defaultValue!
+                                                )
+                                              }
+                                              title={`Auf Standardwert (${String(
+                                                param.defaultValue
+                                              )}) zurücksetzen`}
+                                              aria-label={`Parameter ${param.label} auf Standardwert zurücksetzen`}
+                                              className="p-1 text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 rounded"
+                                            >
+                                              <RotateCcw
+                                                className="w-3.5 h-3.5"
+                                                aria-hidden="true"
+                                              />
+                                            </button>
+                                          )}
+                                          {isCustomParam && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleDeleteParameter(param.id)}
+                                              aria-label={`Parameter ${param.label} entfernen`}
+                                              className="p-1 text-slate-400 hover:text-rose-600 rounded"
+                                            >
+                                              <Trash2
+                                                className="w-3.5 h-3.5"
+                                                aria-hidden="true"
+                                              />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {paramError && (
+                                        <p className="mt-1.5 text-xs text-rose-600 dark:text-rose-400">
+                                          {paramError.message}
+                                        </p>
+                                      )}
                                     </div>
-                                    <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
-                                      {!paramSearch.trim() &&
-                                        paramMenuPathFilter.length > 1 &&
-                                        paramMenuPathFilter[0] === group.section && (
-                                          <button
-                                            type="button"
-                                            onClick={() => setParamMenuPathFilter([group.section])}
-                                            className="text-sky-700 dark:text-sky-400 hover:underline font-medium whitespace-nowrap"
-                                          >
-                                            Ganzen Bereich anzeigen
-                                          </button>
+
+                                    {nestedBranches.length > 0 && (
+                                      <div
+                                        className={`${
+                                          visualDepth < 2 ? 'mx-3 sm:mx-4 mb-3' : 'mx-2 mb-2.5'
+                                        } space-y-2`}
+                                      >
+                                        {nestedBranches.map((br) =>
+                                          renderBranch(br, visualDepth + 1)
                                         )}
-                                      <span>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              };
+
+                              const renderBranch = (
+                                branch: ParameterDisplayBranch,
+                                visualDepth: number
+                              ): React.ReactNode => {
+                                const isBranchCollapsed = Boolean(collapsedBranches[branch.key]);
+                                return (
+                                  <div
+                                    key={branch.key}
+                                    className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/35 overflow-hidden"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCollapsedBranches((prev) => ({
+                                          ...prev,
+                                          [branch.key]: !prev[branch.key],
+                                        }))
+                                      }
+                                      aria-expanded={!isBranchCollapsed}
+                                      className="w-full px-3 py-1.5 bg-slate-100/75 dark:bg-slate-900/60 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors"
+                                    >
+                                      <span className="flex items-center gap-1.5 min-w-0 text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+                                        {isBranchCollapsed ? (
+                                          <ChevronRight
+                                            className="w-3.5 h-3.5 shrink-0 text-slate-400"
+                                            aria-hidden="true"
+                                          />
+                                        ) : (
+                                          <ChevronDown
+                                            className="w-3.5 h-3.5 shrink-0 text-slate-400"
+                                            aria-hidden="true"
+                                          />
+                                        )}
+                                        <span className="truncate">{branch.conditionText}</span>
+                                      </span>
+                                      <span className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+                                        {branch.items.length}
+                                      </span>
+                                    </button>
+                                    {!isBranchCollapsed && (
+                                      <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
+                                        {branch.items.map((childItem) =>
+                                          renderDisplayItem(childItem, visualDepth, true)
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              };
+
+                              const renderDisplayItem = (
+                                item: ParameterDisplayItem,
+                                visualDepth: number,
+                                hideConditionCaption = false
+                              ): React.ReactNode => {
+                                if (item.kind === 'branch') {
+                                  return (
+                                    <div
+                                      key={item.branch.key}
+                                      className={visualDepth === 0 ? 'p-3' : 'p-2'}
+                                    >
+                                      {renderBranch(item.branch, visualDepth + 1)}
+                                    </div>
+                                  );
+                                }
+                                return renderParamRow(item, visualDepth, hideConditionCaption);
+                              };
+
+                              return (
+                                <section
+                                  key={group.section || 'default'}
+                                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden"
+                                >
+                                  {group.section && (
+                                    <div className="px-4 py-2.5 bg-slate-50/80 dark:bg-slate-950/40 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                                      <h2 className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                        {group.section}
+                                      </h2>
+                                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                                         {group.totalCount} Parameter
                                         {group.clusterCos.length > 0 &&
-                                          ` · ${group.clusterCos.length} aktive KOs`}
-                                      </span>
-                                    </div>
-                                  </div>
-                                )}
-
-                            <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
-                              {group.subClusters.map((sub) => (
-                                <div key={sub.subSection || 'root'}>
-                                  {sub.subSection && (
-                                    <div className="px-4 py-2 bg-slate-50/70 dark:bg-slate-950/35 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2">
-                                      <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                                        {sub.subSection}
-                                      </h3>
-                                      <span className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
-                                        {sub.nodes.length}
+                                          ` · ${group.clusterCos.length} KOs`}
                                       </span>
                                     </div>
                                   )}
 
-                                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                                    {sub.nodes.map((node) => {
-                                      const { param, depth, conditionText } = node;
-                                      const paramError = errorIssues.find(
-                                        (e) => e.parameterId === param.id
-                                      );
-                                      const modified = isParamModified(param);
-                                      const showAmberRow = highlightChanges && modified;
-                                      const isCustomParam = param.id.startsWith('P-CUSTOM-');
-                                      const inputId = `full-param-${param.id}`;
-
-                                      const indentClass =
-                                        depth >= 2
-                                          ? 'pl-6 sm:pl-8 border-l-2 border-l-sky-300 dark:border-l-sky-700/70'
-                                          : depth === 1
-                                          ? 'pl-3.5 sm:pl-4 border-l-2 border-l-sky-200 dark:border-l-sky-800/70'
-                                          : '';
-                                      const rowBgClass = showAmberRow
-                                        ? 'bg-amber-50/70 dark:bg-amber-950/25 shadow-[inset_3px_0_0_0_#f59e0b]'
-                                        : depth > 0
-                                        ? 'bg-slate-50/50 dark:bg-slate-950/30'
-                                        : 'bg-white dark:bg-slate-900';
-
-                                      const depSummaryParts: string[] = [];
-                                      if (node.activeDependentParamCount > 0) {
-                                        depSummaryParts.push(
-                                          `${node.activeDependentParamCount} Unterparameter`
-                                        );
-                                      }
-                                      if (node.activeDependentCoCount > 0) {
-                                        depSummaryParts.push(
-                                          `${node.activeDependentCoCount} ${
-                                            node.activeDependentCoCount === 1 ? 'KO' : 'KOs'
-                                          }`
-                                        );
-                                      }
+                                  <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                                    {group.subClusters.map((sub, subIdx) => {
+                                      const subKey = `${group.section}::${sub.subSection || subIdx}`;
+                                      const isSubCollapsed = Boolean(collapsedSubBlocks[subKey]);
+                                      const showSubHeader = Boolean(sub.displaySubSection);
 
                                       return (
-                                        <div key={param.id} className={rowBgClass}>
-                                          {param.separatorInfo && (
-                                            <div className="px-4 py-2 bg-sky-50/70 dark:bg-sky-950/30 border-b border-sky-100 dark:border-sky-900/50 text-[11px] text-sky-900 dark:text-sky-200">
-                                              {param.separatorInfo}
+                                        <div key={subKey}>
+                                          {showSubHeader && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setCollapsedSubBlocks((prev) => ({
+                                                  ...prev,
+                                                  [subKey]: !prev[subKey],
+                                                }))
+                                              }
+                                              aria-expanded={!isSubCollapsed}
+                                              className="w-full px-4 py-2 bg-slate-50/75 dark:bg-slate-950/35 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-slate-900/60 transition-colors"
+                                            >
+                                              <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 min-w-0">
+                                                {isSubCollapsed ? (
+                                                  <ChevronRight
+                                                    className="w-3.5 h-3.5 shrink-0 text-slate-400"
+                                                    aria-hidden="true"
+                                                  />
+                                                ) : (
+                                                  <ChevronDown
+                                                    className="w-3.5 h-3.5 shrink-0 text-slate-400"
+                                                    aria-hidden="true"
+                                                  />
+                                                )}
+                                                <span className="truncate">
+                                                  {sub.displaySubSection}
+                                                </span>
+                                              </h3>
+                                              <span className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums shrink-0">
+                                                {sub.nodes.length}
+                                              </span>
+                                            </button>
+                                          )}
+
+                                          {(!showSubHeader || !isSubCollapsed) && (
+                                            <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                                              {sub.displayItems.map((item) =>
+                                                renderDisplayItem(item, 0, false)
+                                              )}
                                             </div>
                                           )}
-                                          <div
-                                            className={`px-4 py-3 transition-colors ${
-                                              paramError ? 'bg-rose-50/50 dark:bg-rose-950/20' : ''
-                                            }`}
-                                          >
-                                            <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(230px,300px)_auto] items-center gap-3 md:gap-4">
-                                              <div className={`min-w-0 space-y-0.5 ${indentClass}`}>
-                                                {conditionText && (
-                                                  <div className="text-[11px] font-medium text-sky-700 dark:text-sky-400">
-                                                    ↳ {conditionText}
-                                                  </div>
-                                                )}
-                                                <div className="flex flex-wrap items-center gap-2">
-                                                  <label
-                                                    htmlFor={
-                                                      param.uiHint === 'radio' ? `${inputId}-0` : inputId
-                                                    }
-                                                    title={`${param.name}${
-                                                      param.type === 'number' &&
-                                                      param.min !== undefined &&
-                                                      param.max !== undefined
-                                                        ? ` (${param.min}–${param.max}${
-                                                            param.unit ? ` ${param.unit}` : ''
-                                                          })`
-                                                        : ''
-                                                    }`}
-                                                    className={`text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 leading-snug ${
-                                                      depth === 0 &&
-                                                      (node.totalDependentParamCount > 0 ||
-                                                        node.totalDependentCoCount > 0)
-                                                        ? 'font-semibold'
-                                                        : 'font-medium'
-                                                    }`}
-                                                  >
-                                                    {param.label}
-                                                  </label>
-                                                  {showAmberRow && (
-                                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
-                                                      Geändert
-                                                    </span>
-                                                  )}
-                                                </div>
-                                                {depSummaryParts.length > 0 ? (
-                                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                                                    Steuert: {depSummaryParts.join(' · ')}
-                                                  </div>
-                                                ) : (
-                                                  (node.totalDependentParamCount > 0 ||
-                                                    node.totalDependentCoCount > 0) && (
-                                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                                                      Je nach Auswahl einblendbar:{' '}
-                                                      {node.totalDependentParamCount > 0 &&
-                                                        `${node.totalDependentParamCount} Unterparameter`}
-                                                      {node.totalDependentParamCount > 0 &&
-                                                        node.totalDependentCoCount > 0 &&
-                                                        ' · '}
-                                                      {node.totalDependentCoCount > 0 &&
-                                                        `${node.totalDependentCoCount} ${
-                                                          node.totalDependentCoCount === 1
-                                                            ? 'KO'
-                                                            : 'KOs'
-                                                        }`}
-                                                    </div>
-                                                  )
-                                                )}
-                                              </div>
-
-                                              <div className="min-w-0">
-                                                <ParameterControl
-                                                  param={param}
-                                                  inputId={inputId}
-                                                  onChange={(val) =>
-                                                    handleUpdateParameterValue(param.id, val)
-                                                  }
-                                                />
-                                              </div>
-
-                                              <div className="flex items-center justify-end gap-1 md:w-12 shrink-0">
-                                                {modified && param.defaultValue !== undefined && (
-                                                  <button
-                                                    type="button"
-                                                    onClick={() =>
-                                                      handleUpdateParameterValue(
-                                                        param.id,
-                                                        param.defaultValue!
-                                                      )
-                                                    }
-                                                    title={`Auf Standardwert (${String(
-                                                      param.defaultValue
-                                                    )}) zurücksetzen`}
-                                                    aria-label={`Parameter ${param.label} auf Standardwert zurücksetzen`}
-                                                    className="p-1 text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 rounded"
-                                                  >
-                                                    <RotateCcw
-                                                      className="w-3.5 h-3.5"
-                                                      aria-hidden="true"
-                                                    />
-                                                  </button>
-                                                )}
-                                                {isCustomParam && (
-                                                  <button
-                                                    type="button"
-                                                    onClick={() => handleDeleteParameter(param.id)}
-                                                    aria-label={`Parameter ${param.label} entfernen`}
-                                                    className="p-1 text-slate-400 hover:text-rose-600 rounded"
-                                                  >
-                                                    <Trash2
-                                                      className="w-3.5 h-3.5"
-                                                      aria-hidden="true"
-                                                    />
-                                                  </button>
-                                                )}
-                                              </div>
-                                            </div>
-
-                                            {paramError && (
-                                              <p className="mt-1.5 text-xs text-rose-600 dark:text-rose-400">
-                                                {paramError.message}
-                                              </p>
-                                            )}
-                                          </div>
                                         </div>
                                       );
                                     })}
-                                  </div>
-                                </div>
-                              ))}
 
                               {group.clusterCos.length > 0 && (
                                 <div className="p-4 bg-slate-50/40 dark:bg-slate-950/20 space-y-2.5">
@@ -1947,8 +2228,9 @@ export const ParametersView: React.FC<ParametersViewProps> = ({
                               )}
                             </div>
                           </section>
-                        ))}
-                      </div>
+                        );
+                      })}
+                    </div>
                     )}
                       </div>
                     </div>

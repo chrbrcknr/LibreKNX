@@ -402,3 +402,193 @@ test('applyCatalogProductToDevice binds .knxprod parameters & KOs onto an existi
   assert.equal(boundNamed.parameters[0].value, '0');
 });
 
+import {
+  buildParameterMenuTree,
+  formatRelativeSubSection,
+  groupClusterNodesForDisplay,
+  normalizeParameterMenuPath,
+} from './parameterConditions';
+
+test('normalizeParameterMenuPath, formatRelativeSubSection, and buildParameterMenuTree handle deep Glastaster II paths cleanly', () => {
+  assert.deepEqual(
+    normalizeParameterMenuPath({
+      section: 'Bedienen / Anzeige',
+      menuPath: ['Bedienen / Anzeige', 'Bedienen / Anzeige', 'Tastenfunktionen', 'Tastenpaar 1/2', 'Kurzer Tastendruck'],
+    }),
+    ['Bedienen / Anzeige', 'Tastenfunktionen', 'Tastenpaar 1/2', 'Kurzer Tastendruck']
+  );
+
+  assert.equal(
+    formatRelativeSubSection(
+      'Tastenfunktionen · Tastenpaar 1/2 · Kurzer Tastendruck',
+      ['Bedienen / Anzeige', 'Tastenfunktionen', 'Tastenpaar 1/2'],
+      'Bedienen / Anzeige'
+    ),
+    'Kurzer Tastendruck'
+  );
+  assert.equal(
+    formatRelativeSubSection(
+      'Tastenfunktionen · Tastenpaar 1/2',
+      ['Bedienen / Anzeige', 'Tastenfunktionen', 'Tastenpaar 1/2'],
+      'Bedienen / Anzeige'
+    ),
+    ''
+  );
+
+  const params: DeviceParameter[] = [
+    {
+      id: 'P1',
+      name: 'P1',
+      label: 'Allgemein: Display',
+      type: 'number',
+      value: 30,
+      section: 'Allgemein',
+      menuPath: ['Allgemein', 'Display'],
+    },
+    {
+      id: 'P2',
+      name: 'P2',
+      label: 'Taste 1: Funktion',
+      type: 'select',
+      value: '1',
+      section: 'Bedienen / Anzeige',
+      menuPath: ['Bedienen / Anzeige', 'Tastenfunktionen', 'Tastenpaar 1/2', 'Taste 1'],
+      options: [{ value: '1', label: 'Schalten' }],
+    },
+    {
+      id: 'P3',
+      name: 'P3',
+      label: 'Taste 1: Status-LED',
+      type: 'boolean',
+      value: true,
+      section: 'Bedienen / Anzeige',
+      menuPath: ['Bedienen / Anzeige', 'Tastenfunktionen', 'Tastenpaar 1/2', 'Taste 1', 'Status-LED'],
+    },
+  ];
+  const tree = buildParameterMenuTree(params);
+  assert.equal(tree.length, 2);
+  assert.equal(tree[1].name, 'Bedienen / Anzeige');
+  assert.equal(tree[1].count, 2);
+  assert.equal(tree[1].children[0].children[0].children[0].children[0].name, 'Status-LED');
+});
+
+test('groupClusterNodesForDisplay groups sibling conditional children under one branch and supports 3-level recursive function discovery', () => {
+  const params: DeviceParameter[] = [
+    {
+      id: 'P-ROOT',
+      name: 'PairMode',
+      label: 'Tastenpaar 1/2: Betriebsart',
+      type: 'select',
+      value: '1',
+      section: 'Tastenfunktionen',
+      menuPath: ['Tastenfunktionen', 'Tastenpaar 1/2'],
+      options: [
+        { value: '0', label: 'Inaktiv' },
+        { value: '1', label: 'Einzeltasten' },
+      ],
+    },
+    {
+      id: 'P-T1',
+      name: 'T1Mode',
+      label: 'Taste 1: Funktion',
+      type: 'select',
+      value: '1',
+      section: 'Tastenfunktionen',
+      menuPath: ['Tastenfunktionen', 'Tastenpaar 1/2'],
+      options: [
+        { value: '1', label: 'Schalten' },
+        { value: '2', label: 'Farbtemperatur RGB' },
+      ],
+      visibleWhen: [{ paramId: 'P-ROOT', test: '1' }],
+    },
+    {
+      id: 'P-T1-A',
+      name: 'T1Short',
+      label: 'Kurzer Tastendruck',
+      type: 'select',
+      value: '1',
+      section: 'Tastenfunktionen',
+      menuPath: ['Tastenfunktionen', 'Tastenpaar 1/2'],
+      options: [{ value: '1', label: 'Umschalten' }],
+      visibleWhen: [
+        { paramId: 'P-ROOT', test: '1' },
+        { paramId: 'P-T1', test: '1' },
+      ],
+    },
+    {
+      id: 'P-T1-B',
+      name: 'T1Cycle',
+      label: 'Zyklisch senden',
+      type: 'boolean',
+      value: false,
+      section: 'Tastenfunktionen',
+      menuPath: ['Tastenfunktionen', 'Tastenpaar 1/2'],
+      visibleWhen: [
+        { paramId: 'P-ROOT', test: '1' },
+        { paramId: 'P-T1', test: '1' },
+      ],
+    },
+    {
+      id: 'P-T1-KELVIN',
+      name: 'T1Kelvin',
+      label: 'Farbtemperatur Startwert (K)',
+      type: 'number',
+      value: 2700,
+      section: 'Tastenfunktionen',
+      menuPath: ['Tastenfunktionen', 'Tastenpaar 1/2'],
+      visibleWhen: [
+        { paramId: 'P-ROOT', test: '1' },
+        { paramId: 'P-T1', test: '2' },
+      ],
+    },
+  ];
+
+  const visible = getVisibleParameters(params);
+  const flatNodes = buildClusterParameterTree(visible, params, [], []);
+  const display = groupClusterNodesForDisplay(flatNodes);
+
+  assert.equal(display.length, 1);
+  assert.equal(display[0].kind, 'param');
+  if (display[0].kind === 'param') {
+    assert.equal(display[0].node.param.id, 'P-ROOT');
+    assert.equal(display[0].nestedBranches.length, 1);
+    assert.equal(display[0].nestedBranches[0].items.length, 1);
+    const t1Item = display[0].nestedBranches[0].items[0];
+    assert.equal(t1Item.kind, 'param');
+    if (t1Item.kind === 'param') {
+      assert.equal(t1Item.node.param.id, 'P-T1');
+      assert.equal(t1Item.nestedBranches.length, 1);
+      // Both T1Short and T1Cycle grouped into ONE branch instead of repeating conditionText!
+      assert.equal(t1Item.nestedBranches[0].items.length, 2);
+      assert.equal(t1Item.nestedBranches[0].conditionText, 'Taste 1: Funktion = Schalten');
+    }
+  }
+
+  // Test external-parent branch grouping when P-ROOT is excluded from slice
+  const orphanNodes = buildClusterParameterTree(
+    visible.filter((p) => p.id === 'P-T1-A' || p.id === 'P-T1-B'),
+    params,
+    [],
+    []
+  );
+  const groupedOrphans = groupClusterNodesForDisplay(orphanNodes);
+  assert.equal(groupedOrphans.length, 1);
+  assert.equal(groupedOrphans[0].kind, 'branch');
+  if (groupedOrphans[0].kind === 'branch') {
+    assert.equal(groupedOrphans[0].branch.items.length, 2);
+  }
+
+  // Test recursive 2-hop activation step resolution when Root is reset to '0'
+  const inactiveParams = params.map((p) => (p.id === 'P-ROOT' ? { ...p, value: '0' } : p));
+  const deepSuggs = findFunctionSuggestions(inactiveParams, [], 'Farbtemperatur');
+  const kelvinSugg = deepSuggs.find((s) => s.title === 'Farbtemperatur Startwert (K)');
+  assert.ok(kelvinSugg);
+  assert.deepEqual(
+    kelvinSugg.steps.map((st) => ({ id: st.paramId, val: st.targetValue })),
+    [
+      { id: 'P-ROOT', val: '1' },
+      { id: 'P-T1', val: '2' },
+    ]
+  );
+});
+

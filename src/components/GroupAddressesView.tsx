@@ -7,7 +7,9 @@ import { ColumnResizeHandle, ResizableSplitHandle } from './ResizableDivider';
 
 interface GroupAddressesViewProps {
   project: KnxProject;
+  selectedGaId: string | null;
   searchQuery: string;
+  onSelectGa: (gaId: string | null) => void;
   onAddGroupAddress: (address: string, name: string, dpt: DptCode, description: string) => void;
   onDeleteGroupAddress: (gaId: string) => void;
   onSelectDevice: (deviceId: string) => void;
@@ -16,7 +18,9 @@ interface GroupAddressesViewProps {
 
 export const GroupAddressesView: React.FC<GroupAddressesViewProps> = ({
   project,
+  selectedGaId,
   searchQuery,
+  onSelectGa,
   onAddGroupAddress,
   onDeleteGroupAddress,
   onSelectDevice,
@@ -24,9 +28,6 @@ export const GroupAddressesView: React.FC<GroupAddressesViewProps> = ({
 }) => {
   const [selectedMain, setSelectedMain] = useState<number | null>(null);
   const [selectedMiddle, setSelectedMiddle] = useState<number | null>(null);
-  const [selectedGaId, setSelectedGaId] = useState<string | null>(
-    project.groupAddresses[0]?.id ?? null
-  );
   const [showCreateForm, setShowCreateForm] = useState(false);
 
   const [newAddress, setNewAddress] = useState('');
@@ -503,7 +504,7 @@ export const GroupAddressesView: React.FC<GroupAddressesViewProps> = ({
                       <td className="py-2.5 px-4">
                         <button
                           type="button"
-                          onClick={() => setSelectedGaId(ga.id)}
+                          onClick={() => onSelectGa(ga.id)}
                           className="font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 text-left"
                         >
                           {ga.name}

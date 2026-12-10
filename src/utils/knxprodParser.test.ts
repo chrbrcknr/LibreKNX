@@ -815,4 +815,84 @@ test('parseKnxprodBuffer supports UIHint (RadioButton/CheckBox), defaultValue, P
   assert.equal(travelParams[0].defaultValue, 45);
 });
 
+test('parseKnxprodBuffer skips empty wrapper ParameterBlocks, preserves Access="ReadOnly", and scopes non-Module deduplicated forward choose conditions', async () => {
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+<KNX xmlns="http://knx.org/xml/project/21">
+  <ManufacturerData>
+    <Manufacturer RefId="M-0083" Name="MDT technologies">
+      <ApplicationPrograms>
+        <ApplicationProgram Id="APP-GT2-WRAP" Name="GT2 Wrapper Test" DefaultLanguage="de-DE">
+          <Static>
+            <ParameterTypes>
+              <ParameterType Id="PT-MODE" Name="BtnMode">
+                <TypeRestriction Base="Value" SizeInBit="8">
+                  <Enumeration Value="0" Text="Nicht aktiv" />
+                  <Enumeration Value="1" Text="Schalten" />
+                </TypeRestriction>
+              </ParameterType>
+              <ParameterType Id="PT-RO" Name="FwVer">
+                <TypeText SizeInBit="64" />
+              </ParameterType>
+            </ParameterTypes>
+            <Parameters>
+              <Parameter Id="P-RO" Name="FirmwareInfo" Access="ReadOnly" ParameterType="PT-RO" Text="Applikations-Version" Value="V2.4" />
+              <Parameter Id="P-BTN" Name="BtnFunc" ParameterType="PT-MODE" Text="Tastenfunktion" Value="0" />
+              <Parameter Id="P-SUB" Name="BtnCmd" ParameterType="PT-MODE" Text="Schaltbefehl" Value="1" />
+            </Parameters>
+            <ParameterRefs>
+              <ParameterRef Id="PR-RO" RefId="P-RO" />
+              <ParameterRef Id="PR-BTN" RefId="P-BTN" />
+              <ParameterRef Id="PR-SUB" RefId="P-SUB" />
+            </ParameterRefs>
+            <ComObjectTable />
+          </Static>
+          <Dynamic>
+            <Channel Id="CH-1" Text="Taste 1">
+              <ParameterBlock Id="PB-WRAP-1" Name="pb_layout_1">
+                <ParameterRefRef RefId="PR-RO" />
+                <choose ParamRefId="PR-BTN">
+                  <when test="1">
+                    <ParameterRefRef RefId="PR-SUB" />
+                  </when>
+                </choose>
+                <ParameterRefRef RefId="PR-BTN" />
+              </ParameterBlock>
+            </Channel>
+            <Channel Id="CH-2" Text="Taste 2">
+              <ParameterBlock Id="PB-WRAP-2" Text="">
+                <ParameterRefRef RefId="PR-BTN" />
+                <choose ParamRefId="PR-BTN">
+                  <when test="1">
+                    <ParameterRefRef RefId="PR-SUB" />
+                  </when>
+                </choose>
+              </ParameterBlock>
+            </Channel>
+          </Dynamic>
+        </ApplicationProgram>
+      </ApplicationPrograms>
+    </Manufacturer>
+  </ManufacturerData>
+</KNX>`;
+
+  const res = await parseKnxprodBuffer(new TextEncoder().encode(xml), 'GT2_Wrapper.xml');
+  const item = res.items[0];
+  assert.ok(item);
+
+  const roParam = item.defaultParameters.find((p) => p.name === 'FirmwareInfo');
+  assert.ok(roParam);
+  assert.equal(roParam.readOnly, true);
+  // Wrapper pb_layout_1 must NOT pollute menuPath!
+  assert.deepEqual(roParam.menuPath, ['Taste 1']);
+
+  const btns = item.defaultParameters.filter((p) => p.name === 'BtnFunc');
+  const subs = item.defaultParameters.filter((p) => p.name === 'BtnCmd');
+  assert.equal(btns.length, 2);
+  assert.equal(subs.length, 2);
+  // CH-1 forward <choose> bound to btns[0]; CH-2 deduplicated <choose> bound to btns[1]!
+  assert.equal(subs[0].visibleWhen?.[0]?.paramId, btns[0].id);
+  assert.equal(subs[1].visibleWhen?.[0]?.paramId, btns[1].id);
+  assert.notEqual(btns[0].id, btns[1].id);
+  assert.deepEqual(subs[1].menuPath, ['Taste 2']);
+});
 

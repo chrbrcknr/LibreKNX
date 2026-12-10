@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BuildingSpace,
   CatalogItem,
   ComObjectFlags,
   DptCode,
+  GroupAddress,
   KnxBusProgramResult,
   KnxDevice,
   KnxIpInterfaceConfig,
@@ -13,8 +14,7 @@ import {
   Language,
   WorkspaceTab,
 } from './types/knx';
-import { DEMO_PROJECTS, KNX_CATALOG, createInitialTelegrams } from './utils/starterData';
-import { checkDptCompatibility, parseGroupAddress } from './utils/knxDpt';
+import { DEMO_PROJECTS, createInitialTelegrams } from './utils/starterData';
 import {
   exportGroupAddressesToEsf,
   exportProjectToKnxprojBytes,
@@ -37,6 +37,7 @@ import {
   discoverStandaloneGateways,
   loadRemoteWorkspaceData,
   programBusDevice,
+  readAllBusDevicesAndParameters,
   saveRemoteCatalog,
   saveRemoteIpInterface,
   saveRemoteProjects,
@@ -45,9 +46,27 @@ import {
 } from './utils/knxTransportBridge';
 import { mergeCatalogItems } from './utils/catalogBackup';
 import {
-  applyCatalogProductToDevice,
-  instantiateCatalogDevice,
-} from './utils/parameterConditions';
+  BusScanMergeDecision,
+  applyBusScanMerge,
+  computeBusScanDeviations,
+} from './core/busScanMerge';
+import {
+  addCatalogDeviceToProject,
+  addGroupAddressToProject,
+  addLineToProject,
+  addSpaceToProject,
+  bindCatalogProductInProject,
+  deleteDeviceFromProject,
+  deleteGroupAddressFromProject,
+  deleteSpaceFromProject,
+  linkGroupAddressOnDevice,
+  toggleComFlagOnDevice,
+  unlinkGroupAddressOnDevice,
+  updateDeviceInProject,
+  updateGroupAddressInProject,
+} from './core/projectCommands';
+import { useWorkspaceUndoRedo } from './hooks/useWorkspaceUndoRedo';
+import { useNavigationHistory } from './hooks/useNavigationHistory';
 import {
   ProjectHistoryMap,
   ProjectVersionSnapshot,
@@ -88,23 +107,42 @@ const normalizeFormatLabel = (raw?: string): string => {
   return raw;
 };
 
-export default function App() {
-  const [projects, setProjects] = useState<KnxProject[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY_PROJECTS);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.map((p: KnxProject) => ({
-            ...p,
-            etsVersion: normalizeFormatLabel(p.etsVersion),
-          }));
-        }
+const loadInitialProjects = (): KnxProject[] => {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_PROJECTS);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((p: KnxProject) => ({
+          ...p,
+          etsVersion: normalizeFormatLabel(p.etsVersion),
+        }));
       }
-    } catch {
-      // Ignore invalid localStorage
     }
-    return DEMO_PROJECTS;
+  } catch {
+    // Ignore invalid localStorage
+  }
+  return DEMO_PROJECTS;
+};
+
+export default function App() {
+  const showNoticeRef = useRef<(msg: string) => void>(() => {});
+
+  const {
+    present: projects,
+    commit: commitProjects,
+    replacePresent: replaceProjects,
+    resetHistory: resetProjectsHistory,
+    undo: undoProjects,
+    redo: redoProjects,
+    canUndo,
+    canRedo,
+    undoLabel,
+    redoLabel,
+  } = useWorkspaceUndoRedo<KnxProject[]>(loadInitialProjects, (dir, lbl) => {
+    if (lbl) {
+      showNoticeRef.current(`${dir === 'undo' ? 'Rückgängig' : 'Wiederholen'}: ${lbl}`);
+    }
   });
 
   const [activeProjectId, setActiveProjectId] = useState<string>(() => {
@@ -126,12 +164,19 @@ export default function App() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(
     activeProject.devices[2]?.id ?? activeProject.devices[0]?.id ?? null
   );
+  const [selectedGaId, setSelectedGaId] = useState<string | null>(
+    activeProject.groupAddresses[0]?.id ?? null
+  );
+  const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(
+    activeProject.spaces[0]?.id ?? null
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [language, setLanguage] = useState<Language>('de');
   const [isDark, setIsDark] = useState(false);
 
   const [telegrams, setTelegrams] = useState<KnxTelegram[]>(() => createInitialTelegrams());
   const [isRecording, setIsRecording] = useState(true);
+  const [isReadingAllBus, setIsReadingAllBus] = useState(false);
 
   const [isImportOpen, setIsImportOpen] = useState(false);
   const [importModalTab, setImportModalTab] = useState<ImportModalTab>('knxproj');
@@ -204,11 +249,13 @@ export default function App() {
             ...p,
             etsVersion: normalizeFormatLabel(p.etsVersion),
           }));
-          setProjects(normalized);
+          resetProjectsHistory(normalized);
           setActiveProjectId((curr) =>
             normalized.some((p) => p.id === curr) ? curr : normalized[0].id
           );
           setSelectedDeviceId(normalized[0].devices[0]?.id ?? null);
+          setSelectedGaId(normalized[0].groupAddresses[0]?.id ?? null);
+          setSelectedSpaceId(normalized[0].spaces[0]?.id ?? null);
         }
         if (remote?.catalog) {
           setCustomCatalog(remote.catalog);
@@ -222,7 +269,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [resetProjectsHistory]);
 
   useEffect(() => {
     if (busConnection.runtime === 'browser-only') return;
@@ -289,11 +336,83 @@ export default function App() {
     }
   }, [isDark]);
 
-  const showNotice = (msg: string) => {
+  const showNotice = useCallback((msg: string) => {
     setStatusBanner(msg);
     window.setTimeout(() => {
       setStatusBanner((curr) => (curr === msg ? null : curr));
     }, 4500);
+  }, []);
+  showNoticeRef.current = showNotice;
+
+  const effectiveSelectedDeviceId = useMemo(
+    () =>
+      selectedDeviceId && activeProject.devices.some((d) => d.id === selectedDeviceId)
+        ? selectedDeviceId
+        : activeProject.devices[0]?.id ?? null,
+    [activeProject.devices, selectedDeviceId]
+  );
+
+  const effectiveSelectedGaId = useMemo(
+    () =>
+      selectedGaId && activeProject.groupAddresses.some((g) => g.id === selectedGaId)
+        ? selectedGaId
+        : activeProject.groupAddresses[0]?.id ?? null,
+    [activeProject.groupAddresses, selectedGaId]
+  );
+
+  const effectiveSelectedSpaceId = useMemo(
+    () =>
+      selectedSpaceId === null
+        ? null
+        : activeProject.spaces.some((s) => s.id === selectedSpaceId)
+        ? selectedSpaceId
+        : activeProject.spaces[0]?.id ?? null,
+    [activeProject.spaces, selectedSpaceId]
+  );
+
+  const navHistory = useNavigationHistory<WorkspaceTab>({
+    tab: activeTab,
+    deviceId: effectiveSelectedDeviceId,
+    gaId: effectiveSelectedGaId,
+    spaceId: effectiveSelectedSpaceId,
+  });
+
+  useEffect(() => {
+    navHistory.record({
+      tab: activeTab,
+      deviceId: effectiveSelectedDeviceId,
+      gaId: effectiveSelectedGaId,
+      spaceId: effectiveSelectedSpaceId,
+    });
+  }, [
+    activeTab,
+    effectiveSelectedDeviceId,
+    effectiveSelectedGaId,
+    effectiveSelectedSpaceId,
+    navHistory.record,
+  ]);
+
+  const handleGoBack = () => {
+    const prev = navHistory.popPrevious();
+    if (!prev) return;
+    setActiveTab(prev.tab);
+    setSelectedDeviceId(prev.deviceId);
+    setSelectedGaId(prev.gaId);
+    setSelectedSpaceId(prev.spaceId);
+  };
+
+  const handleUndo = () => {
+    const label = undoProjects();
+    if (label) {
+      showNotice(`Rückgängig: ${label}`);
+    }
+  };
+
+  const handleRedo = () => {
+    const label = redoProjects();
+    if (label) {
+      showNotice(`Wiederholen: ${label}`);
+    }
   };
 
   const updateActiveProject = (
@@ -307,8 +426,9 @@ export default function App() {
       lastModified: timestamp,
     };
 
-    setProjects((prevList) =>
-      prevList.map((p) => (p.id === current.id ? nextProject : p))
+    commitProjects(
+      (prevList) => prevList.map((p) => (p.id === current.id ? nextProject : p)),
+      historyLabel
     );
     setProjectHistory((prevHistory) => {
       const withBaseline = ensureBaselineSnapshots(prevHistory, [current], 'Ausgangsstand');
@@ -323,7 +443,7 @@ export default function App() {
       ...activeProject,
       lastModified: snapshotTime,
     };
-    setProjects((prevList) =>
+    replaceProjects((prevList) =>
       prevList.map((p) => (p.id === activeProject.id ? stampedProject : p))
     );
     setProjectHistory((prevHistory) =>
@@ -334,8 +454,9 @@ export default function App() {
 
   const handleRevertVersion = (entry: ProjectVersionSnapshot) => {
     const restored = structuredClone(entry.snapshot);
-    setProjects((prevList) =>
-      prevList.map((p) => (p.id === activeProject.id ? restored : p))
+    commitProjects(
+      (prevList) => prevList.map((p) => (p.id === activeProject.id ? restored : p)),
+      `Wiederhergestellt (${formatLastModified(entry.lastModified, language)})`
     );
     setProjectHistory((prevHistory) =>
       recordProjectSnapshot(
@@ -363,15 +484,12 @@ export default function App() {
   };
 
   const selectedDevice =
-    activeProject.devices.find((d) => d.id === selectedDeviceId) ?? null;
+    activeProject.devices.find((d) => d.id === effectiveSelectedDeviceId) ?? null;
 
   const handleUpdateDevice = (updated: KnxDevice) => {
     const addr = `${updated.areaAddress}.${updated.lineAddress}.${updated.deviceAddress}`;
     updateActiveProject(
-      (proj) => ({
-        ...proj,
-        devices: proj.devices.map((d) => (d.id === updated.id ? updated : d)),
-      }),
+      (proj) => updateDeviceInProject(proj, updated),
       `Gerät PA ${addr} (${updated.name}) geändert`
     );
   };
@@ -379,13 +497,10 @@ export default function App() {
   const handleDeleteDevice = (deviceId: string) => {
     const target = activeProject.devices.find((d) => d.id === deviceId);
     updateActiveProject(
-      (proj) => ({
-        ...proj,
-        devices: proj.devices.filter((d) => d.id !== deviceId),
-      }),
+      (proj) => deleteDeviceFromProject(proj, deviceId),
       target ? `Gerät ${target.name} entfernt` : 'Gerät entfernt'
     );
-    if (selectedDeviceId === deviceId) {
+    if (effectiveSelectedDeviceId === deviceId) {
       setSelectedDeviceId(null);
     }
     showNotice('Gerät wurde aus dem Projekt entfernt.');
@@ -436,7 +551,9 @@ export default function App() {
         })
         .catch((err) => {
           showNotice(
-            err instanceof Error ? err.message : `Bus-Programmierung für PA ${plan.physicalAddress} fehlgeschlagen.`
+            err instanceof Error
+              ? err.message
+              : `Bus-Programmierung für PA ${plan.physicalAddress} fehlgeschlagen.`
           );
         });
       return plan;
@@ -495,32 +612,14 @@ export default function App() {
     const ga = activeProject.groupAddresses.find((g) => g.id === groupAddressId);
     if (!dev || !co || !ga) return false;
 
-    const compat = checkDptCompatibility(co.dpt, ga.dpt, co.objectSize, ga.address);
-    if (!compat.compatible) {
-      showNotice(compat.reason ?? 'Inkompatibler Datentyp (DPT) — Verknüpfung verhindert.');
+    const check = linkGroupAddressOnDevice(activeProject, deviceId, comObjectId, groupAddressId);
+    if (!check.ok) {
+      showNotice(check.error ?? 'Inkompatibler Datentyp (DPT) — Verknüpfung verhindert.');
       return false;
     }
 
     updateActiveProject(
-      (proj) => ({
-        ...proj,
-        devices: proj.devices.map((d) => {
-          if (d.id !== deviceId) return d;
-          return {
-            ...d,
-            programming: { ...d.programming, Grp: false },
-            comObjects: d.comObjects.map((item) => {
-              if (item.id !== comObjectId) return item;
-              if (item.groupAddressIds.includes(groupAddressId)) return item;
-              return {
-                ...item,
-                groupAddressIds: [...item.groupAddressIds, groupAddressId],
-                sendingGroupAddressId: item.sendingGroupAddressId ?? groupAddressId,
-              };
-            }),
-          };
-        }),
-      }),
+      (proj) => linkGroupAddressOnDevice(proj, deviceId, comObjectId, groupAddressId).project,
       `GA ${ga.address} mit KO ${co.number} verknüpft`
     );
     return true;
@@ -531,28 +630,10 @@ export default function App() {
     comObjectId: string,
     groupAddressId: string
   ) => {
-    updateActiveProject((proj) => ({
-      ...proj,
-      devices: proj.devices.map((dev) => {
-        if (dev.id !== deviceId) return dev;
-        return {
-          ...dev,
-          programming: { ...dev.programming, Grp: false },
-          comObjects: dev.comObjects.map((co) => {
-            if (co.id !== comObjectId) return co;
-            const remaining = co.groupAddressIds.filter((id) => id !== groupAddressId);
-            return {
-              ...co,
-              groupAddressIds: remaining,
-              sendingGroupAddressId:
-                co.sendingGroupAddressId === groupAddressId
-                  ? remaining[0]
-                  : co.sendingGroupAddressId,
-            };
-          }),
-        };
-      }),
-    }));
+    updateActiveProject(
+      (proj) => unlinkGroupAddressOnDevice(proj, deviceId, comObjectId, groupAddressId),
+      'Gruppenadresse vom KO getrennt'
+    );
   };
 
   const handleToggleComFlag = (
@@ -560,23 +641,10 @@ export default function App() {
     comObjectId: string,
     flag: keyof ComObjectFlags
   ) => {
-    updateActiveProject((proj) => ({
-      ...proj,
-      devices: proj.devices.map((dev) => {
-        if (dev.id !== deviceId) return dev;
-        return {
-          ...dev,
-          programming: { ...dev.programming, Par: false },
-          comObjects: dev.comObjects.map((co) => {
-            if (co.id !== comObjectId) return co;
-            return {
-              ...co,
-              flags: { ...co.flags, [flag]: !co.flags[flag] },
-            };
-          }),
-        };
-      }),
-    }));
+    updateActiveProject(
+      (proj) => toggleComFlagOnDevice(proj, deviceId, comObjectId, flag),
+      'KO-Flag geändert'
+    );
   };
 
   const handleAddGroupAddress = (
@@ -585,81 +653,40 @@ export default function App() {
     dpt: DptCode,
     description: string
   ) => {
-    const parsed = parseGroupAddress(address);
-    if (!parsed) return;
-    const newGaId = `GA-${parsed.main}-${parsed.middle}-${parsed.sub}-${Date.now().toString(36)}`;
-
+    const preview = addGroupAddressToProject(activeProject, address, name, dpt, description);
+    if (!preview.createdGa) {
+      showNotice(`Gruppenadresse ${address} konnte nicht angelegt werden (ungültig oder bereits vorhanden).`);
+      return;
+    }
     updateActiveProject(
-      (proj) => {
-        const nextRanges = [...proj.groupRanges];
-        if (!nextRanges.some((r) => r.level === 'main' && r.mainNumber === parsed.main)) {
-          nextRanges.push({
-            id: `GR-M-${parsed.main}`,
-            level: 'main',
-            start: parsed.main << 11,
-            end: (parsed.main << 11) + 2047,
-            mainNumber: parsed.main,
-            name: `Hauptgruppe ${parsed.main}`,
-          });
-        }
-        if (
-          !nextRanges.some(
-            (r) =>
-              r.level === 'middle' &&
-              r.mainNumber === parsed.main &&
-              r.middleNumber === parsed.middle
-          )
-        ) {
-          nextRanges.push({
-            id: `GR-MID-${parsed.main}-${parsed.middle}`,
-            level: 'middle',
-            start: (parsed.main << 11) | (parsed.middle << 8),
-            end: ((parsed.main << 11) | (parsed.middle << 8)) + 255,
-            mainNumber: parsed.main,
-            middleNumber: parsed.middle,
-            name: `Mittelgruppe ${parsed.main}/${parsed.middle}`,
-          });
-        }
-
-        return {
-          ...proj,
-          groupRanges: nextRanges,
-          groupAddresses: [
-            ...proj.groupAddresses,
-            {
-              id: newGaId,
-              main: parsed.main,
-              middle: parsed.middle,
-              sub: parsed.sub,
-              address: `${parsed.main}/${parsed.middle}/${parsed.sub}`,
-              name,
-              dpt,
-              description,
-            },
-          ],
-        };
-      },
+      (proj) => addGroupAddressToProject(proj, address, name, dpt, description).project,
       `Gruppenadresse ${address} angelegt`
     );
+    setSelectedGaId(preview.createdGa.id);
     showNotice(`Gruppenadresse ${address} (${name}) angelegt.`);
+  };
+
+  const handleUpdateGroupAddress = (
+    gaId: string,
+    patch: Partial<Pick<GroupAddress, 'name' | 'dpt' | 'description'>>
+  ) => {
+    const ga = activeProject.groupAddresses.find((g) => g.id === gaId);
+    updateActiveProject(
+      (proj) => updateGroupAddressInProject(proj, gaId, patch),
+      ga ? `Gruppenadresse ${ga.address} aktualisiert` : 'Gruppenadresse aktualisiert'
+    );
   };
 
   const handleDeleteGroupAddress = (gaId: string) => {
     const ga = activeProject.groupAddresses.find((g) => g.id === gaId);
     updateActiveProject(
-      (proj) => ({
-        ...proj,
-        groupAddresses: proj.groupAddresses.filter((g) => g.id !== gaId),
-        devices: proj.devices.map((d) => ({
-          ...d,
-          comObjects: d.comObjects.map((co) => ({
-            ...co,
-            groupAddressIds: co.groupAddressIds.filter((id) => id !== gaId),
-          })),
-        })),
-      }),
+      (proj) => deleteGroupAddressFromProject(proj, gaId),
       ga ? `Gruppenadresse ${ga.address} gelöscht` : 'Gruppenadresse gelöscht'
     );
+    if (effectiveSelectedGaId === gaId) {
+      const nextGa = activeProject.groupAddresses.find((g) => g.id !== gaId);
+      setSelectedGaId(nextGa?.id ?? null);
+    }
   };
 
   const handleAddSpace = (
@@ -667,18 +694,33 @@ export default function App() {
     type: BuildingSpace['type'],
     parentId: string | null
   ) => {
-    updateActiveProject((proj) => ({
-      ...proj,
-      spaces: [
-        ...proj.spaces,
-        {
-          id: `SP-${Date.now().toString(36)}`,
-          name,
-          type,
-          parentId: type === 'Building' ? null : parentId,
-        },
-      ],
-    }));
+    const preview = addSpaceToProject(activeProject, name, type, parentId);
+    updateActiveProject(
+      (proj) => addSpaceToProject(proj, name, type, parentId, preview.createdSpace.id).project,
+      `Bereich „${name}“ angelegt`
+    );
+    setSelectedSpaceId(preview.createdSpace.id);
+    showNotice(`Gebäudebereich „${name}“ angelegt.`);
+  };
+
+  const handleDeleteSpace = (spaceId: string) => {
+    const preview = deleteSpaceFromProject(activeProject, spaceId);
+    if (preview.removedSpaceIds.length === 0) return;
+    const spaceName = activeProject.spaces.find((s) => s.id === spaceId)?.name ?? 'Bereich';
+    updateActiveProject(
+      (proj) => deleteSpaceFromProject(proj, spaceId).project,
+      `Bereich „${spaceName}“ gelöscht`
+    );
+    if (selectedSpaceId && preview.removedSpaceIds.includes(selectedSpaceId)) {
+      setSelectedSpaceId(null);
+    }
+    showNotice(
+      `„${spaceName}“ gelöscht${
+        preview.unassignedDeviceCount > 0
+          ? ` (${preview.unassignedDeviceCount} Gerät(e) ohne Raumzuweisung)`
+          : ''
+      }.`
+    );
   };
 
   const handleAddLine = (
@@ -687,19 +729,10 @@ export default function App() {
     name: string,
     medium: 'TP' | 'IP' | 'RF'
   ) => {
-    updateActiveProject((proj) => ({
-      ...proj,
-      lines: [
-        ...proj.lines,
-        {
-          id: `L-${Date.now().toString(36)}`,
-          areaId,
-          address,
-          name,
-          medium,
-        },
-      ],
-    }));
+    updateActiveProject(
+      (proj) => addLineToProject(proj, areaId, address, name, medium),
+      `Linie ${address} (${name}) hinzugefügt`
+    );
   };
 
   const handleAddDeviceFromCatalog = (
@@ -708,35 +741,18 @@ export default function App() {
     lineAddr: number,
     roomId?: string
   ) => {
-    const usedAddrs = new Set(
-      activeProject.devices
-        .filter((d) => d.areaAddress === areaAddr && d.lineAddress === lineAddr)
-        .map((d) => d.deviceAddress)
-    );
-    let nextAddr = 1;
-    while (usedAddrs.has(nextAddr) && nextAddr < 255) {
-      nextAddr += 1;
-    }
-
-    const newId = `D-${Date.now().toString(36)}`;
-    const newDevice = instantiateCatalogDevice(
-      item,
-      newId,
-      areaAddr,
-      lineAddr,
-      nextAddr,
-      roomId
-    );
-
+    const preview = addCatalogDeviceToProject(activeProject, item, areaAddr, lineAddr, roomId);
     updateActiveProject(
       (proj) => ({
         ...proj,
-        devices: [...proj.devices, newDevice],
+        devices: [...proj.devices, preview.createdDevice],
       }),
-      `Gerät ${item.name} (${areaAddr}.${lineAddr}.${nextAddr}) hinzugefügt`
+      `Gerät ${item.name} (${areaAddr}.${lineAddr}.${preview.createdDevice.deviceAddress}) hinzugefügt`
     );
-    setSelectedDeviceId(newId);
-    showNotice(`${item.name} als ${areaAddr}.${lineAddr}.${nextAddr} hinzugefügt.`);
+    setSelectedDeviceId(preview.createdDevice.id);
+    showNotice(
+      `${item.name} als ${areaAddr}.${lineAddr}.${preview.createdDevice.deviceAddress} hinzugefügt.`
+    );
   };
 
   const handleImportCatalogItems = (items: CatalogItem[], sourceLabel?: string) => {
@@ -757,15 +773,12 @@ export default function App() {
     item: CatalogItem,
     opts?: { replaceName?: boolean }
   ) => {
-    const existing = activeProject.devices.find((d) => d.id === deviceId);
-    if (!existing) return;
-    const updated = applyCatalogProductToDevice(existing, item, opts);
+    const preview = bindCatalogProductInProject(activeProject, deviceId, item, opts);
+    if (!preview.updatedDevice) return;
+    const updated = preview.updatedDevice;
     const pa = `${updated.areaAddress}.${updated.lineAddress}.${updated.deviceAddress}`;
     updateActiveProject(
-      (proj) => ({
-        ...proj,
-        devices: proj.devices.map((d) => (d.id === deviceId ? updated : d)),
-      }),
+      (proj) => bindCatalogProductInProject(proj, deviceId, item, opts).project,
       `Produktdatenbank „${item.name}“ mit PA ${pa} verknüpft`
     );
     setSelectedDeviceId(deviceId);
@@ -778,6 +791,70 @@ export default function App() {
     setCatalogContextRoomId(undefined);
     setCatalogTargetDeviceId(deviceId);
     setIsCatalogOpen(true);
+  };
+
+  const handleApplyBusScanMerge = (
+    decisions: BusScanMergeDecision[],
+    summaryLabel = 'Bus-Scan Merge'
+  ) => {
+    if (decisions.length === 0) return;
+    const result = applyBusScanMerge(activeProject, decisions);
+    updateActiveProject(() => result.project, summaryLabel);
+    if (result.project.devices.length > 0 && !effectiveSelectedDeviceId) {
+      setSelectedDeviceId(result.project.devices[0].id);
+    }
+    showNotice(
+      `Bus-Übernahme abgeschlossen: ${result.addedDevices} neue Geräte, ${result.updatedDevices} aktualisiert, ${result.addedGroupAddresses} GAs, ${result.linkedObjects} KO-Links, ${result.adoptedParameters} Parameterwerte übernommen.`
+    );
+  };
+
+  const handleReadAllBusDevices = async () => {
+    if (isReadingAllBus) return;
+    if (
+      busConnection.runtime === 'browser-only' ||
+      (busConnection.runtime === 'standalone-server' && !busConnection.connected)
+    ) {
+      showNotice(
+        'Bitte zuerst im Fenster „IP-Interface“ ein KNX-Gateway oder den Virtuellen Test-Bus verbinden.'
+      );
+      return;
+    }
+
+    setIsReadingAllBus(true);
+    showNotice('Lese alle erreichbaren Busteilnehmer, GAs und Parameterwerte vom Bus...');
+    try {
+      const busDevices = await readAllBusDevicesAndParameters(
+        busConnection.runtime,
+        activeProject,
+        customCatalog
+      );
+      if (busDevices.length === 0) {
+        showNotice('Keine erreichbaren Busteilnehmer auf den projektierten Linien gefunden.');
+        return;
+      }
+
+      const analysis = computeBusScanDeviations(busDevices, activeProject);
+      const devByPa = new Map(busDevices.map((d) => [d.physicalAddress, d]));
+      const decisions: BusScanMergeDecision[] = analysis.reports
+        .map((r) => ({
+          info: devByPa.get(r.physicalAddress)!,
+          action: (r.status === 'new' ? 'add-new' : 'merge-bus') as BusScanMergeDecision['action'],
+        }))
+        .filter((d) => Boolean(d.info));
+
+      handleApplyBusScanMerge(
+        decisions,
+        `Kompletter Bus-Readout (${decisions.length} Gerät(e))`
+      );
+    } catch (err) {
+      showNotice(
+        err instanceof Error
+          ? `Bus-Auslesen fehlgeschlagen: ${err.message}`
+          : 'Komplettes Bus-Auslesen fehlgeschlagen.'
+      );
+    } finally {
+      setIsReadingAllBus(false);
+    }
   };
 
   const handleExportKnxproj = async () => {
@@ -822,7 +899,10 @@ export default function App() {
         id: activeProject.id,
         lastModified: timestamp,
       };
-      setProjects((prev) => prev.map((p) => (p.id === activeProject.id ? updated : p)));
+      commitProjects(
+        (prev) => prev.map((p) => (p.id === activeProject.id ? updated : p)),
+        'Merge / Excel-Einpflege'
+      );
       setProjectHistory((prev) =>
         recordProjectSnapshot(prev, updated, 'Merge / Excel-Einpflege', { force: true })
       );
@@ -831,6 +911,8 @@ export default function App() {
           ? curr
           : updated.devices[0]?.id ?? null
       );
+      setSelectedGaId(updated.groupAddresses[0]?.id ?? null);
+      setSelectedSpaceId(updated.spaces[0]?.id ?? null);
       setActiveTab('topology');
       showNotice(notice);
       return;
@@ -841,12 +923,14 @@ export default function App() {
       id: `${nextProject.id}-${Date.now().toString(36)}`,
       lastModified: timestamp,
     };
-    setProjects((prev) => [uniqueProject, ...prev]);
+    commitProjects((prev) => [uniqueProject, ...prev], 'Zusammengeführt / Excel-Import');
     setProjectHistory((prev) =>
       recordProjectSnapshot(prev, uniqueProject, 'Zusammengeführt / Excel-Import', { force: true })
     );
     setActiveProjectId(uniqueProject.id);
     setSelectedDeviceId(uniqueProject.devices[0]?.id ?? null);
+    setSelectedGaId(uniqueProject.groupAddresses[0]?.id ?? null);
+    setSelectedSpaceId(uniqueProject.spaces[0]?.id ?? null);
     setActiveTab('topology');
     showNotice(notice);
   };
@@ -860,12 +944,14 @@ export default function App() {
       id: `${imported.id}-${Date.now().toString(36)}`,
       lastModified: imported.lastModified || new Date().toISOString(),
     };
-    setProjects((prev) => [uniqueProject, ...prev]);
+    commitProjects((prev) => [uniqueProject, ...prev], 'ETS-Import (.knxproj)');
     setProjectHistory((prev) =>
       recordProjectSnapshot(prev, uniqueProject, 'ETS-Import (.knxproj)', { force: true })
     );
     setActiveProjectId(uniqueProject.id);
     setSelectedDeviceId(uniqueProject.devices[0]?.id ?? null);
+    setSelectedGaId(uniqueProject.groupAddresses[0]?.id ?? null);
+    setSelectedSpaceId(uniqueProject.spaces[0]?.id ?? null);
     setActiveTab('topology');
     showNotice(
       `ETS-Projekt "${imported.name}" importiert (${diagnostics.devicesImported} Geräte, ${diagnostics.groupAddressesImported} GAs).`
@@ -916,12 +1002,14 @@ export default function App() {
       ],
       groupAddresses: [],
     };
-    setProjects((prev) => [blank, ...prev]);
+    commitProjects((prev) => [blank, ...prev], `Projekt „${name}“ angelegt`);
     setProjectHistory((prev) =>
       recordProjectSnapshot(prev, blank, 'Projekt neu angelegt', { force: true })
     );
     setActiveProjectId(newId);
     setSelectedDeviceId(null);
+    setSelectedGaId(null);
+    setSelectedSpaceId(blank.spaces[0]?.id ?? null);
     setActiveTab('topology');
     showNotice(`Neues KNX-Projekt "${name}" erstellt.`);
   };
@@ -936,21 +1024,26 @@ export default function App() {
       name: `${orig.name} (Kopie)`,
       lastModified: new Date().toISOString(),
     };
-    setProjects((prev) => [copy, ...prev]);
+    commitProjects((prev) => [copy, ...prev], `Kopie von „${orig.name}“`);
     setProjectHistory((prev) =>
       recordProjectSnapshot(prev, copy, `Kopie von „${orig.name}“`, { force: true })
     );
     setActiveProjectId(copyId);
+    setSelectedGaId(copy.groupAddresses[0]?.id ?? null);
+    setSelectedSpaceId(copy.spaces[0]?.id ?? null);
   };
 
   const handleDeleteProject = (id: string) => {
     const remaining = projects.filter((p) => p.id !== id);
     if (remaining.length === 0) return;
-    setProjects(remaining);
+    const deleted = projects.find((p) => p.id === id);
+    commitProjects((prev) => prev.filter((p) => p.id !== id), `Projekt „${deleted?.name ?? id}“ gelöscht`);
     setProjectHistory((prev) => removeProjectHistory(prev, id));
     if (activeProjectId === id) {
       setActiveProjectId(remaining[0].id);
       setSelectedDeviceId(remaining[0].devices[0]?.id ?? null);
+      setSelectedGaId(remaining[0].groupAddresses[0]?.id ?? null);
+      setSelectedSpaceId(remaining[0].spaces[0]?.id ?? null);
     }
   };
 
@@ -1023,6 +1116,14 @@ export default function App() {
         onSelectTab={setActiveTab}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
+        canGoBack={navHistory.canGoBack}
+        onGoBack={handleGoBack}
+        canUndo={canUndo}
+        undoLabel={undoLabel}
+        onUndo={handleUndo}
+        canRedo={canRedo}
+        redoLabel={redoLabel}
+        onRedo={handleRedo}
         onExportKnxproj={handleExportKnxproj}
         onExportEsf={handleExportEsf}
         onOpenLinuxGuide={() => setIsLinuxGuideOpen(true)}
@@ -1064,6 +1165,8 @@ export default function App() {
               setActiveProjectId(id);
               const found = projects.find((p) => p.id === id);
               setSelectedDeviceId(found?.devices[0]?.id ?? null);
+              setSelectedGaId(found?.groupAddresses[0]?.id ?? null);
+              setSelectedSpaceId(found?.spaces[0]?.id ?? null);
               setActiveTab('topology');
             }}
             onCreateProject={handleCreateProject}
@@ -1076,11 +1179,14 @@ export default function App() {
         {activeTab === 'buildings' && (
           <BuildingsView
             project={activeProject}
-            selectedDeviceId={selectedDeviceId}
+            selectedDeviceId={effectiveSelectedDeviceId}
+            selectedSpaceId={effectiveSelectedSpaceId}
             searchQuery={searchQuery}
             onSelectDevice={setSelectedDeviceId}
+            onSelectSpace={setSelectedSpaceId}
             onOpenDeviceParameters={handleOpenDeviceParameters}
             onAddSpace={handleAddSpace}
+            onDeleteSpace={handleDeleteSpace}
             onOpenCatalog={(roomId) => {
               setCatalogTargetDeviceId(null);
               setCatalogContextRoomId(roomId);
@@ -1092,8 +1198,10 @@ export default function App() {
         {activeTab === 'topology' && (
           <TopologyView
             project={activeProject}
-            selectedDeviceId={selectedDeviceId}
+            catalog={customCatalog}
+            selectedDeviceId={effectiveSelectedDeviceId}
             searchQuery={searchQuery}
+            isReadingAllBus={isReadingAllBus}
             onSelectDevice={setSelectedDeviceId}
             onOpenDeviceParameters={handleOpenDeviceParameters}
             onProgramDevice={(id) => setProgrammingDeviceId(id)}
@@ -1105,15 +1213,18 @@ export default function App() {
               setIsCatalogOpen(true);
             }}
             onOpenBusScan={() => setIsBusScanOpen(true)}
+            onReadAllBusDevices={() => void handleReadAllBusDevices()}
+            onBindSuggestedCatalog={(deviceId, item) => handleBindCatalogProduct(deviceId, item)}
+            onOpenCatalogForDevice={handleOpenCatalogForDevice}
           />
         )}
 
         {activeTab === 'parameters' && (
           <ParametersView
             project={activeProject}
-            catalog={[...customCatalog, ...KNX_CATALOG]}
+            catalog={customCatalog}
             ipInterface={ipInterfaceConfig}
-            selectedDeviceId={selectedDeviceId}
+            selectedDeviceId={effectiveSelectedDeviceId}
             searchQuery={searchQuery}
             onSelectDevice={setSelectedDeviceId}
             onUpdateDevice={handleUpdateDevice}
@@ -1130,7 +1241,9 @@ export default function App() {
         {activeTab === 'groupAddresses' && (
           <GroupAddressesView
             project={activeProject}
+            selectedGaId={effectiveSelectedGaId}
             searchQuery={searchQuery}
+            onSelectGa={setSelectedGaId}
             onAddGroupAddress={handleAddGroupAddress}
             onDeleteGroupAddress={handleDeleteGroupAddress}
             onSelectDevice={setSelectedDeviceId}
@@ -1164,7 +1277,10 @@ export default function App() {
               onResize={setInspectorWidth}
             />
             <PropertiesInspector
+              activeTab={activeTab}
               device={selectedDevice}
+              selectedGaId={effectiveSelectedGaId}
+              selectedSpaceId={effectiveSelectedSpaceId}
               activeProject={activeProject}
               projectHistory={projectHistory[activeProject.id] ?? []}
               groupAddresses={activeProject.groupAddresses}
@@ -1178,6 +1294,11 @@ export default function App() {
               onLinkGroupAddress={handleLinkGroupAddress}
               onUnlinkGroupAddress={handleUnlinkGroupAddress}
               onToggleComFlag={handleToggleComFlag}
+              onUpdateGroupAddress={handleUpdateGroupAddress}
+              onDeleteGroupAddress={handleDeleteGroupAddress}
+              onDeleteSpace={handleDeleteSpace}
+              onSelectDevice={setSelectedDeviceId}
+              onOpenDeviceParameters={handleOpenDeviceParameters}
               onOpenParametersPage={() => setActiveTab('parameters')}
               onBindCatalogProduct={handleBindCatalogProduct}
               onOpenCatalogForDevice={handleOpenCatalogForDevice}
@@ -1274,9 +1395,11 @@ export default function App() {
         isOpen={isBusScanOpen}
         onClose={() => setIsBusScanOpen(false)}
         project={activeProject}
+        customCatalog={customCatalog}
         runtimeEnv={busConnection.runtime}
         busStatus={busConnection}
         onOpenIpInterface={() => setIsIpInterfaceOpen(true)}
+        onApplyBusScanMerge={handleApplyBusScanMerge}
         onRecoverIntoProject={(entries) => {
           if (entries.length === 0) return;
           const selectedPas = entries.map((e) => e.physicalAddress);
@@ -1285,7 +1408,7 @@ export default function App() {
             () => merged.project,
             `Bus-Recovery: +${merged.addedDevices} Geräte, ${merged.updatedDevices} aktualisiert, +${merged.addedGroupAddresses} GAs`
           );
-          if (merged.project.devices.length > 0 && !selectedDeviceId) {
+          if (merged.project.devices.length > 0 && !effectiveSelectedDeviceId) {
             setSelectedDeviceId(merged.project.devices[0].id);
           }
           showNotice(
@@ -1298,12 +1421,17 @@ export default function App() {
             projectName,
             selectedPas: entries.map((e) => e.physicalAddress),
           });
-          setProjects((prev) => [reconstructed, ...prev]);
+          commitProjects(
+            (prev) => [reconstructed, ...prev],
+            'Aus Bus-Recovery rekonstruiert'
+          );
           setProjectHistory((prev) =>
             recordProjectSnapshot(prev, reconstructed, 'Aus Bus-Recovery rekonstruiert', { force: true })
           );
           setActiveProjectId(reconstructed.id);
           setSelectedDeviceId(reconstructed.devices[0]?.id ?? null);
+          setSelectedGaId(reconstructed.groupAddresses[0]?.id ?? null);
+          setSelectedSpaceId(reconstructed.spaces[0]?.id ?? null);
           setActiveTab('topology');
           showNotice(
             `Neues Projekt „${reconstructed.name}“ rekonstruiert (${reconstructed.devices.length} Geräte, ${reconstructed.groupAddresses.length} GAs).`

@@ -440,3 +440,186 @@ export function summarizeMemoryDiff(rows: MemoryDiffRow[]): {
     total: matched + diff + expectedOnly + actualOnly,
   };
 }
+
+/**
+ * Unpacks a raw numeric, boolean, select, or text value from a byte slice at (byteOffset, bitOffset, bitSize).
+ */
+export function unpackValueFromBuffer(
+  buf: Uint8Array,
+  byteOffset: number,
+  bitOffset: number,
+  bitSize: number,
+  param: { type: KnxDevice['parameters'][number]['type']; options?: Array<{ value: string }> },
+  signed = false
+): string | number | boolean | null {
+  if (byteOffset < 0 || byteOffset >= buf.length || bitSize <= 0) return null;
+
+  if (param.type === 'text' && bitSize >= 8) {
+    const byteCount = Math.min(Math.floor(bitSize / 8), buf.length - byteOffset);
+    let out = '';
+    for (let i = 0; i < byteCount; i++) {
+      const code = buf[byteOffset + i];
+      if (code === 0) break;
+      out += String.fromCharCode(code);
+    }
+    return out;
+  }
+
+  let rawVal = 0;
+  if (bitOffset === 0 && bitSize % 8 === 0) {
+    const byteLen = Math.min(bitSize / 8, buf.length - byteOffset);
+    if (byteLen <= 0) return null;
+    for (let i = 0; i < byteLen; i++) {
+      rawVal = (rawVal << 8) | (buf[byteOffset + i] & 0xff);
+    }
+  } else {
+    for (let bit = 0; bit < bitSize; bit++) {
+      const absBit = byteOffset * 8 + bitOffset + bit;
+      const bIdx = Math.floor(absBit / 8);
+      const bitInByte = 7 - (absBit % 8);
+      if (bIdx < 0 || bIdx >= buf.length) return null;
+      const bitVal = (buf[bIdx] >>> bitInByte) & 1;
+      rawVal = (rawVal << 1) | bitVal;
+    }
+  }
+
+  let numVal = rawVal >>> 0;
+  if (signed && bitSize < 32) {
+    const signBit = 1 << (bitSize - 1);
+    if ((numVal & signBit) !== 0) {
+      numVal = numVal - (1 << bitSize);
+    }
+  }
+
+  if (param.type === 'boolean') {
+    return numVal !== 0;
+  }
+  if (param.type === 'select') {
+    const strNum = String(numVal);
+    if (param.options && param.options.length > 0) {
+      const exact = param.options.find((o) => o.value === strNum || Number(o.value) === numVal);
+      if (exact) return exact.value;
+      return param.options[0].value;
+    }
+    return strNum;
+  }
+  return numVal;
+}
+
+/**
+ * Computes minimal contiguous bus memory read ranges covering a device's `.knxprod` parameter offsets.
+ */
+export function getReadableParameterMemoryRanges(
+  device: KnxDevice
+): Array<{ address: number; length: number }> {
+  const map = device.memoryMap;
+  if (!map || map.segments.length === 0 || map.parameterRefs.length === 0) return [];
+
+  const segBaseById = new Map<string, { baseAddr: number; size: number }>();
+  for (const seg of map.segments) {
+    const size = Math.max(0, Math.min(65535, seg.size || 0));
+    if (size === 0) continue;
+    const baseAddr = seg.isRelative
+      ? seg.offset > 0
+        ? seg.offset
+        : 0x4000
+      : seg.address ?? seg.offset ?? 0x0100;
+    segBaseById.set(seg.id, { baseAddr, size });
+  }
+
+  const intervals: Array<{ start: number; end: number }> = [];
+  for (const ref of map.parameterRefs) {
+    const seg = segBaseById.get(ref.codeSegmentId);
+    if (!seg) continue;
+    const absStart = (seg.baseAddr + ref.offset) & 0xffff;
+    const byteLen = Math.max(1, Math.ceil((ref.bitOffset + ref.bitSize) / 8));
+    intervals.push({ start: absStart, end: absStart + byteLen });
+  }
+
+  if (intervals.length === 0) return [];
+  intervals.sort((a, b) => a.start - b.start);
+
+  const merged: Array<{ address: number; length: number }> = [];
+  let curStart = intervals[0].start;
+  let curEnd = intervals[0].end;
+
+  for (let i = 1; i < intervals.length; i++) {
+    const iv = intervals[i];
+    if (iv.start <= curEnd + 12 && Math.max(curEnd, iv.end) - curStart <= 128) {
+      curEnd = Math.max(curEnd, iv.end);
+    } else {
+      merged.push({ address: curStart, length: Math.min(256, curEnd - curStart) });
+      curStart = iv.start;
+      curEnd = iv.end;
+    }
+  }
+  merged.push({ address: curStart, length: Math.min(256, curEnd - curStart) });
+  return merged;
+}
+
+/**
+ * Decodes bus memory ranges back into live parameter values using the device's `.knxprod` memoryMap.
+ */
+export function decodeParametersFromMemoryRanges(
+  device: KnxDevice,
+  readRanges: Array<{ address: number; bytes: number[] }>
+): { parameters: KnxDevice['parameters']; updatedCount: number } {
+  const map = device.memoryMap;
+  if (!map || map.segments.length === 0 || map.parameterRefs.length === 0 || readRanges.length === 0) {
+    return { parameters: device.parameters, updatedCount: 0 };
+  }
+
+  const byteAtAddress = new Map<number, number>();
+  for (const range of readRanges) {
+    for (let i = 0; i < range.bytes.length; i++) {
+      byteAtAddress.set((range.address + i) & 0xffff, range.bytes[i] & 0xff);
+    }
+  }
+
+  const segById = new Map<string, { baseAddr: number; size: number }>();
+  for (const seg of map.segments) {
+    const size = Math.max(0, Math.min(65535, seg.size || 0));
+    if (size === 0) continue;
+    const baseAddr = seg.isRelative
+      ? seg.offset > 0
+        ? seg.offset
+        : 0x4000
+      : seg.address ?? seg.offset ?? 0x0100;
+    segById.set(seg.id, { baseAddr, size });
+  }
+
+  const refByParamId = new Map(map.parameterRefs.map((r) => [r.paramId, r]));
+  let updatedCount = 0;
+
+  const nextParams = device.parameters.map((param) => {
+    const ref = refByParamId.get(param.id);
+    if (!ref) return param;
+    const seg = segById.get(ref.codeSegmentId);
+    if (!seg) return param;
+
+    const absByteStart = (seg.baseAddr + ref.offset) & 0xffff;
+    const byteLen = Math.max(1, Math.ceil((ref.bitOffset + ref.bitSize) / 8));
+    const slice = new Uint8Array(byteLen);
+    for (let i = 0; i < byteLen; i++) {
+      const b = byteAtAddress.get((absByteStart + i) & 0xffff);
+      if (b === undefined) return param;
+      slice[i] = b;
+    }
+
+    const decoded = unpackValueFromBuffer(slice, 0, ref.bitOffset, ref.bitSize, param, ref.signed);
+    if (decoded === null) return param;
+    if (decoded !== param.value) {
+      updatedCount += 1;
+    }
+    return {
+      ...param,
+      value: decoded,
+    };
+  });
+
+  return {
+    parameters: nextParams,
+    updatedCount,
+  };
+}
+

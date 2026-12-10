@@ -1,5 +1,16 @@
 import React from 'react';
-import { Download, FileSpreadsheet, Moon, Network, Search, Sun, Terminal } from 'lucide-react';
+import {
+  ArrowLeft,
+  Download,
+  FileSpreadsheet,
+  Moon,
+  Network,
+  Redo2,
+  Search,
+  Sun,
+  Terminal,
+  Undo2,
+} from 'lucide-react';
 import { KnxProject, Language, WorkspaceTab } from '../types/knx';
 import { UI_TEXT } from '../i18n/translations';
 
@@ -9,6 +20,14 @@ interface SubToolbarProps {
   onSelectTab: (tab: WorkspaceTab) => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
+  canUndo?: boolean;
+  undoLabel?: string | null;
+  onUndo?: () => void;
+  canRedo?: boolean;
+  redoLabel?: string | null;
+  onRedo?: () => void;
   onExportKnxproj: () => void;
   onExportEsf: () => void;
   onOpenLinuxGuide: () => void;
@@ -26,6 +45,14 @@ export const SubToolbar: React.FC<SubToolbarProps> = ({
   onSelectTab,
   searchQuery,
   onSearchChange,
+  canGoBack = false,
+  onGoBack,
+  canUndo = false,
+  undoLabel,
+  onUndo,
+  canRedo = false,
+  redoLabel,
+  onRedo,
   onExportKnxproj,
   onExportEsf,
   onOpenLinuxGuide,
@@ -48,9 +75,44 @@ export const SubToolbar: React.FC<SubToolbarProps> = ({
 
   return (
     <div className="bg-slate-100/80 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
-      {/* Breadcrumb & unboxed project metadata */}
+      {/* Navigation Back / Undo / Redo + Breadcrumb */}
       <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 min-w-0">
-        <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[240px]">
+        <div className="inline-flex items-center gap-1 shrink-0 mr-1" role="group" aria-label="Verlauf & Navigation">
+          <button
+            type="button"
+            disabled={!canGoBack}
+            onClick={onGoBack}
+            title="Zurück zur vorherigen Ansicht"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Zurück</span>
+          </button>
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={onUndo}
+            aria-label={undoLabel ? `Rückgängig: ${undoLabel}` : 'Rückgängig'}
+            title={undoLabel ? `Rückgängig: ${undoLabel} (Strg+Z)` : 'Rückgängig (Strg+Z)'}
+            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden xl:inline">Undo</span>
+          </button>
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={onRedo}
+            aria-label={redoLabel ? `Wiederholen: ${redoLabel}` : 'Wiederholen'}
+            title={redoLabel ? `Wiederholen: ${redoLabel} (Strg+Y)` : 'Wiederholen (Strg+Y)'}
+            className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Redo2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden xl:inline">Redo</span>
+          </button>
+        </div>
+
+        <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[220px]">
           {project.name}
         </span>
         <span aria-hidden="true" className="text-slate-400">

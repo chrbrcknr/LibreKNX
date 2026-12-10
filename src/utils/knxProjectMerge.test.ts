@@ -224,3 +224,45 @@ test('mergeKnxProjects supports keep-existing, replace-existing, and targetLineA
   assert.equal(movedDev.deviceAddress, 1);
   assert.ok(lineRes.project.lines.some((l) => l.address === 2));
 });
+
+test('mergeKnxProjects unifies distinct root Building nodes into one merged Building', () => {
+  const projA = makeTestProject({
+    id: 'P-A',
+    name: 'Teilprojekt EG',
+    paList: [{ addr: 1, devName: 'Aktor EG', gaIds: ['GA-1'] }],
+    gas: [{ id: 'GA-1', address: '1/0/1', name: 'Flur EG' }],
+    roomName: 'Flur',
+  });
+  projA.spaces[0].name = 'Projekt EG Gebäude';
+  projA.spaces[1].name = 'Erdgeschoss';
+
+  const projB = makeTestProject({
+    id: 'P-B',
+    name: 'Teilprojekt OG',
+    paList: [{ addr: 1, devName: 'Aktor OG', gaIds: ['GA-2'] }],
+    gas: [{ id: 'GA-2', address: '1/0/2', name: 'Flur OG' }],
+    roomName: 'Flur',
+  });
+  projB.spaces[0].name = 'Projekt OG Gebäude';
+  projB.spaces[1].name = 'Obergeschoss';
+
+  const res = mergeKnxProjects(
+    [
+      { id: 'a', label: 'EG', project: projA },
+      { id: 'b', label: 'OG', project: projB },
+    ],
+    { mergedName: 'Gesamthaus' }
+  );
+
+  const buildings = res.project.spaces.filter((s) => s.type === 'Building');
+  assert.equal(buildings.length, 1);
+  assert.equal(buildings[0].name, 'Gesamthaus');
+
+  const floors = res.project.spaces.filter((s) => s.type === 'Floor');
+  assert.equal(floors.length, 2);
+  assert.ok(floors.every((f) => f.parentId === buildings[0].id));
+
+  // Both "Flur" rooms exist under their respective floors (not merged across distinct floors)
+  const rooms = res.project.spaces.filter((s) => s.type === 'Room');
+  assert.equal(rooms.length, 2);
+});

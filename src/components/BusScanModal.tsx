@@ -3,17 +3,28 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
   FolderPlus,
-  History,
+  GitMerge,
   Network,
-  Plus,
   Radio,
   Search,
   Square,
   X,
   XCircle,
 } from 'lucide-react';
-import type { KnxBusDeviceInfo, KnxBusScanEntry, KnxDevice, KnxProject } from '../types/knx';
+import type {
+  CatalogItem,
+  KnxBusDeviceInfo,
+  KnxDevice,
+  KnxProject,
+} from '../types/knx';
+import {
+  BusMergeAction,
+  BusScanMergeDecision,
+  ExtendedBusDeviceInfo,
+  computeBusScanDeviations,
+} from '../core/busScanMerge';
 import {
   buildProjectDeviceFromBusInfo,
   reconcileScannedBusDevice,
@@ -22,6 +33,7 @@ import {
   BusConnectionInfo,
   BusScanProgress,
   RuntimeEnvironment,
+  readAllBusDevicesAndParameters,
   recoverBusLine,
   scanBusLine,
   scanBusProgrammingMode,
@@ -31,11 +43,13 @@ interface BusScanModalProps {
   isOpen: boolean;
   onClose: () => void;
   project: KnxProject;
+  customCatalog?: CatalogItem[];
   runtimeEnv: RuntimeEnvironment;
   busStatus: BusConnectionInfo;
   onOpenIpInterface: () => void;
   onImportScannedDevices: (devices: KnxDevice[]) => void;
   onRecoverIntoProject?: (entries: KnxBusDeviceInfo[]) => void;
+  onApplyBusScanMerge?: (decisions: BusScanMergeDecision[], summaryLabel: string) => void;
   onCreateRecoveredProject?: (entries: KnxBusDeviceInfo[], projectName?: string) => void;
 }
 
@@ -43,11 +57,13 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
   isOpen,
   onClose,
   project,
+  customCatalog = [],
   runtimeEnv,
   busStatus,
   onOpenIpInterface,
   onImportScannedDevices,
   onRecoverIntoProject,
+  onApplyBusScanMerge,
   onCreateRecoveredProject,
 }) => {
   const defaultLine = project.lines.find((l) => l.address > 0) ?? project.lines[0];
@@ -61,9 +77,9 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<BusScanProgress | null>(null);
   const [scanAborted, setScanAborted] = useState(false);
-  const [scanEntries, setScanEntries] = useState<KnxBusScanEntry[] | null>(null);
+  const [rawBusDevices, setRawBusDevices] = useState<ExtendedBusDeviceInfo[] | null>(null);
   const [progModePas, setProgModePas] = useState<string[] | null>(null);
-  const [selectedPas, setSelectedPas] = useState<Record<string, boolean>>({});
+  const [mergeActions, setMergeActions] = useState<Record<string, BusMergeAction>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const scanAbortRef = useRef<AbortController | null>(null);
 
@@ -71,10 +87,10 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
     (runtimeEnv === 'home-assistant' || runtimeEnv === 'standalone-server') &&
     busStatus.connected;
 
-  const reconciledEntries = useMemo(() => {
-    if (!scanEntries) return null;
-    return scanEntries.map((entry) => reconcileScannedBusDevice(entry, project));
-  }, [scanEntries, project]);
+  const deviationAnalysis = useMemo(() => {
+    if (!rawBusDevices) return null;
+    return computeBusScanDeviations(rawBusDevices, project);
+  }, [rawBusDevices, project]);
 
   if (!isOpen) return null;
 
@@ -83,6 +99,15 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
 
   const handleAbortScan = () => {
     scanAbortRef.current?.abort();
+  };
+
+  const applyDefaultMergeActions = (devices: ExtendedBusDeviceInfo[]) => {
+    const analysis = computeBusScanDeviations(devices, project);
+    const nextActions: Record<string, BusMergeAction> = {};
+    for (const r of analysis.reports) {
+      nextActions[r.physicalAddress] = r.defaultAction;
+    }
+    setMergeActions(nextActions);
   };
 
   const handleStartLineScan = async (e: React.FormEvent) => {
@@ -113,33 +138,60 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
         onProgress: (progress: BusScanProgress, devicesSoFar: KnxBusDeviceInfo[]) => {
           setScanProgress(progress);
           if (devicesSoFar.length > 0) {
-            const partialReconciled = devicesSoFar.map((info) =>
-              reconcileScannedBusDevice(info, project)
-            );
-            setScanEntries(partialReconciled);
+            setRawBusDevices(devicesSoFar);
           }
         },
       };
       const rawDevices = recoveryMode
         ? await recoverBusLine(runtimeEnv, opts)
         : await scanBusLine(runtimeEnv, opts);
-      const reconciled = rawDevices.map((info) => reconcileScannedBusDevice(info, project));
-      setScanEntries(reconciled);
+      setRawBusDevices(rawDevices);
       setScanAborted(controller.signal.aborted);
-      const nextSelected: Record<string, boolean> = {};
-      for (const entry of reconciled) {
-        if (recoveryMode) {
-          nextSelected[entry.physicalAddress] = true;
-        } else if (entry.status === 'new') {
-          nextSelected[entry.physicalAddress] = true;
-        }
-      }
-      setSelectedPas(nextSelected);
+      applyDefaultMergeActions(rawDevices);
     } catch (err) {
       if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
         setScanAborted(true);
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Bus-Scan fehlgeschlagen.');
+      }
+    } finally {
+      scanAbortRef.current = null;
+      setIsScanning(false);
+    }
+  };
+
+  const handleReadAllBusAndParams = async () => {
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    setIsScanning(true);
+    setScanAborted(false);
+    setScanProgress({
+      scanned: 0,
+      total: 64,
+      found: 0,
+      currentRange: 'Alle Linien & Parameter…',
+    });
+    setErrorMsg(null);
+    try {
+      const extended = await readAllBusDevicesAndParameters(runtimeEnv, project, customCatalog, {
+        signal: controller.signal,
+        onProgress: (p) => {
+          setScanProgress({
+            scanned: p.scanned,
+            total: p.total,
+            found: p.found,
+            currentRange: `Linie ${p.lineLabel}`,
+          });
+        },
+      });
+      setRawBusDevices(extended);
+      setRecoveryMode(true);
+      applyDefaultMergeActions(extended);
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        setScanAborted(true);
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Bus-Auslesen fehlgeschlagen.');
       }
     } finally {
       scanAbortRef.current = null;
@@ -160,41 +212,45 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
     }
   };
 
-  const entriesList = reconciledEntries ?? [];
-  const newEntries = entriesList.filter((e) => e.status === 'new');
-  const chosenEntries = entriesList.filter((e) => selectedPas[e.physicalAddress]);
-  const selectedNewCount = newEntries.filter((e) => selectedPas[e.physicalAddress]).length;
-  const allSelected = entriesList.length > 0 && chosenEntries.length === entriesList.length;
+  const reports = deviationAnalysis?.reports ?? [];
+  const rawByPa = new Map((rawBusDevices ?? []).map((d) => [d.physicalAddress, d]));
+  const activeMergeDecisions: BusScanMergeDecision[] = reports
+    .map((r) => ({
+      info: rawByPa.get(r.physicalAddress)!,
+      action: mergeActions[r.physicalAddress] ?? r.defaultAction,
+    }))
+    .filter((d) => Boolean(d.info) && d.action !== 'skip');
 
-  const handleToggleAll = () => {
-    if (allSelected) {
-      setSelectedPas({});
+  const handleExecuteMerge = () => {
+    if (activeMergeDecisions.length === 0) return;
+    if (onApplyBusScanMerge) {
+      onApplyBusScanMerge(
+        activeMergeDecisions,
+        `Bus-Scan Merge (${activeMergeDecisions.length} Gerät(e))`
+      );
+      onClose();
       return;
     }
-    const next: Record<string, boolean> = {};
-    for (const entry of entriesList) {
-      next[entry.physicalAddress] = true;
+    if (onRecoverIntoProject) {
+      onRecoverIntoProject(activeMergeDecisions.map((d) => d.info));
+      onClose();
+      return;
     }
-    setSelectedPas(next);
-  };
-
-  const handleImportSelectedNewOnly = () => {
-    const chosen = newEntries.filter((e) => selectedPas[e.physicalAddress]);
-    if (chosen.length === 0) return;
-    const devices = chosen.map((entry) => buildProjectDeviceFromBusInfo(entry));
-    onImportScannedDevices(devices);
-    onClose();
-  };
-
-  const handleRecoverIntoActive = () => {
-    if (chosenEntries.length === 0 || !onRecoverIntoProject) return;
-    onRecoverIntoProject(chosenEntries);
+    const devices = activeMergeDecisions
+      .filter((d) => d.action === 'add-new')
+      .map((d) => buildProjectDeviceFromBusInfo(reconcileScannedBusDevice(d.info, project)));
+    if (devices.length > 0) {
+      onImportScannedDevices(devices);
+    }
     onClose();
   };
 
   const handleCreateNewRecovered = () => {
-    if (chosenEntries.length === 0 || !onCreateRecoveredProject) return;
-    onCreateRecoveredProject(chosenEntries, `Bus-Recovery Linie ${area}.${line}`);
+    const chosen = activeMergeDecisions.length > 0
+      ? activeMergeDecisions.map((d) => d.info)
+      : (rawBusDevices ?? []).filter((d) => d.reachable);
+    if (chosen.length === 0 || !onCreateRecoveredProject) return;
+    onCreateRecoveredProject(chosen, `Bus-Recovery Linie ${area}.${line}`);
     onClose();
   };
 
@@ -213,7 +269,7 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
       aria-modal="true"
       aria-labelledby="knx-bus-scan-title"
     >
-      <div className="w-full max-w-5xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div className="w-full max-w-6xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -225,10 +281,10 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
                 id="knx-bus-scan-title"
                 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate"
               >
-                KNX Linien-Scan &amp; Bus-Recovery
+                KNX Bus-Scan, Abweichungs-Check &amp; Merge
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Erkennt Geräte, Adress-/Assoziationstabellen, Gruppenadressen &amp; OpenKNX-OFM direkt vom Bus
+                Vergleicht erkannte Busteilnehmer, GAs und Parameter direkt mit dem Projekt vor der Übernahme
               </p>
             </div>
           </div>
@@ -269,7 +325,7 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
                   {isBusLive
                     ? runtimeEnv === 'home-assistant'
                       ? 'Scan läuft direkt über Home Assistant KNX (xknx).'
-                      : 'Scan nutzt direkte Punkt-zu-Punkt cEMI-Management-Abfragen über den Standalone-Server (inkl. Virtueller Rest-Bus).'
+                      : 'Scan nutzt direkte Punkt-zu-Punkt cEMI-Management-Abfragen (inkl. Virtueller Test-Bus).'
                     : 'Kein aktives KNX-Gateway verbunden. Verbinde ein IP-Interface oder aktiviere den Virtuellen Test-Bus.'}
                 </div>
               </div>
@@ -380,6 +436,15 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
                   <Radio className="w-3.5 h-3.5 text-rose-600" aria-hidden="true" />
                   Programmier-LED prüfen
                 </button>
+                <button
+                  type="button"
+                  disabled={!isBusLive || isScanning}
+                  onClick={handleReadAllBusAndParams}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50 text-emerald-800 dark:text-emerald-300 rounded-md whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Kompletten Bus &amp; Parameter auslesen
+                </button>
                 {isScanning ? (
                   <button
                     type="button"
@@ -396,7 +461,7 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-md whitespace-nowrap"
                   >
                     <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                    {recoveryMode ? 'Linie scannen & wiederherstellen' : 'Linie scannen'}
+                    {recoveryMode ? 'Linie scannen & abgleichen' : 'Linie scannen'}
                   </button>
                 )}
               </div>
@@ -405,12 +470,12 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
             {isScanning && scanProgress && (
               <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
                 <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 font-mono tabular-nums">
-                  <span>Scanne Block {scanProgress.currentRange} …</span>
+                  <span>Scanne {scanProgress.currentRange} …</span>
                   <span>
                     {scanProgress.scanned}/{scanProgress.total} Adressen · {scanProgress.found} gefunden
                   </span>
                 </div>
-                <div className="h-1.5 w-full bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+                <div className="h-1.5 w-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
                     className="h-full bg-sky-600 transition-all duration-200"
                     style={{
@@ -449,130 +514,154 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
             </div>
           )}
 
+          {/* Deviation Summary Strip */}
+          {deviationAnalysis && (
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+              <div className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                <div className="text-[10px] uppercase tracking-wide text-slate-500">Erkannt auf Bus</div>
+                <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {deviationAnalysis.summary.busCount}
+                </div>
+              </div>
+              <div className="px-3 py-2 rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/60 dark:bg-sky-950/30">
+                <div className="text-[10px] uppercase tracking-wide text-sky-700 dark:text-sky-300">Neu auf Bus</div>
+                <div className="text-base font-bold font-mono tabular-nums text-sky-900 dark:text-sky-100">
+                  {deviationAnalysis.summary.newOnBusCount}
+                </div>
+              </div>
+              <div className="px-3 py-2 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/60 dark:bg-amber-950/30">
+                <div className="text-[10px] uppercase tracking-wide text-amber-700 dark:text-amber-300">Abweichungen</div>
+                <div className="text-base font-bold font-mono tabular-nums text-amber-900 dark:text-amber-100">
+                  {deviationAnalysis.summary.mismatchCount}
+                </div>
+              </div>
+              <div className="px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/60 dark:bg-emerald-950/30">
+                <div className="text-[10px] uppercase tracking-wide text-emerald-700 dark:text-emerald-300">Identisch</div>
+                <div className="text-base font-bold font-mono tabular-nums text-emerald-900 dark:text-emerald-100">
+                  {deviationAnalysis.summary.matchedCount}
+                </div>
+              </div>
+              <div className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+                <div className="text-[10px] uppercase tracking-wide text-slate-500">Nur im Projekt</div>
+                <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {deviationAnalysis.summary.projectOnlyCount}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Results Table */}
-          {reconciledEntries === null ? (
+          {deviationAnalysis === null ? (
             <div className="p-6 text-center rounded-lg border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 space-y-1">
               <Cpu className="w-6 h-6 mx-auto text-slate-400 mb-1" aria-hidden="true" />
               <div className="font-medium text-slate-700 dark:text-slate-300">
                 Noch kein Linien-Scan ausgeführt
               </div>
               <div>
-                Wähle oben den Adressbereich (z. B. <span className="font-mono">1.1.0 – 1.1.31</span>) und starte den Scan. Mit aktiver Bus-Recovery werden Adress- und Assoziationstabellen direkt rekonstruiert.
+                Wähle oben einen Bereich oder nutze <span className="font-semibold">Kompletten Bus &amp; Parameter auslesen</span>, um Bus-Daten gegen das Projekt abzugleichen.
               </div>
             </div>
-          ) : reconciledEntries.length === 0 ? (
+          ) : reports.length === 0 ? (
             <div className="p-6 text-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/30 text-xs text-slate-500 dark:text-slate-400 space-y-1.5">
               <div>
-                {scanAborted ? 'Scan abgebrochen — bis zum Abbruch hat kein Teilnehmer geantwortet.' : (
-                  <>
-                    Im gescannten Bereich <span className="font-mono">{area}.{line}.{startDevice}–{endDevice}</span> hat kein Teilnehmer geantwortet.
-                  </>
-                )}
+                {scanAborted
+                  ? 'Scan abgebrochen — bis zum Abbruch hat kein Teilnehmer geantwortet.'
+                  : `Im gescannten Bereich ${area}.${line}.${startDevice}–${endDevice} hat kein Teilnehmer geantwortet.`}
               </div>
-              {runtimeEnv === 'home-assistant' && (
-                <div className="text-[11px] text-slate-400 dark:text-slate-500 max-w-xl mx-auto">
-                  Hinweis für Home Assistant: Prüfe, ob die aktuelle Integration <span className="font-mono">custom_components/libreknx_ha</span> installiert und Home Assistant danach neu gestartet wurde, und ob Bereich/Linie (z. B. <span className="font-mono">1.1</span>) zum KNX-Tunnel passt.
-                </div>
-              )}
             </div>
           ) : (
             <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                    <th className="py-2 px-3 w-10 text-center">
-                      <input
-                        type="checkbox"
-                        aria-label="Alle erkannten Geräte auswählen"
-                        checked={allSelected}
-                        onChange={handleToggleAll}
-                      />
-                    </th>
                     <th className="py-2 px-3">PA</th>
-                    <th className="py-2 px-3">Hersteller / Gerät</th>
-                    <th className="py-2 px-3">Maske / Stack</th>
-                    <th className="py-2 px-3">GAs &amp; Verknüpfungen (Recovery)</th>
-                    <th className="py-2 px-3">Projekt-Abgleich</th>
+                    <th className="py-2 px-3">Bus-Teilnehmer / Maske</th>
+                    <th className="py-2 px-3">GAs &amp; Parameter (Bus)</th>
+                    <th className="py-2 px-3">Projekt-Abgleich &amp; Abweichungen</th>
+                    <th className="py-2 px-3">Merge-Aktion</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {reconciledEntries.map((entry) => {
+                  {reports.map((rep) => {
+                    const entry = rep.entry;
                     const gaList = entry.recoveredGroupAddresses ?? [];
-                    const assocCount = entry.recoveredAssociations?.length ?? 0;
+                    const currentAction = mergeActions[rep.physicalAddress] ?? rep.defaultAction;
                     return (
-                      <tr key={entry.physicalAddress} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        <td className="py-2 px-3 text-center">
-                          <input
-                            type="checkbox"
-                            aria-label={`PA ${entry.physicalAddress} auswählen`}
-                            checked={Boolean(selectedPas[entry.physicalAddress])}
-                            onChange={(e) =>
-                              setSelectedPas((prev) => ({
-                                ...prev,
-                                [entry.physicalAddress]: e.target.checked,
-                              }))
-                            }
-                          />
+                      <tr key={rep.physicalAddress} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+                        <td className="py-2.5 px-3 font-mono font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
+                          {rep.physicalAddress}
                         </td>
-                        <td className="py-2 px-3 font-mono font-semibold text-indigo-700 dark:text-indigo-400 whitespace-nowrap">
-                          {entry.physicalAddress}
-                        </td>
-                        <td className="py-2 px-3">
-                          <div className="font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
-                            <span>{entry.recoveredProductName ?? entry.manufacturerName ?? 'Unbekannt'}</span>
-                            {entry.hasOpenKnxOfm && (
-                              <span className="px-1.5 py-0.5 text-[10px] font-mono bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded">
-                                OFM
-                              </span>
-                            )}
+                        <td className="py-2.5 px-3 space-y-0.5">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">
+                            {entry.recoveredProductName ?? entry.manufacturerName ?? 'Unbekannt'}
                           </div>
                           <div className="text-[11px] font-mono text-slate-500">
-                            {entry.manufacturerName ?? '—'} ({entry.manufacturerId ?? '—'}) · {entry.serialNumberHex ?? '—'}
+                            {entry.manufacturerName ?? '—'} ({entry.manufacturerId ?? '—'}) · {entry.maskVersion ?? '—'} ·{' '}
+                            {renderLoadState(entry.loadStates?.applicationProgram)}
                           </div>
                         </td>
-                        <td className="py-2 px-3">
-                          <div className="text-slate-800 dark:text-slate-200">
-                            {entry.maskLabel ?? '—'}
+                        <td className="py-2.5 px-3 space-y-0.5">
+                          <div className="font-mono text-[11px] text-teal-700 dark:text-teal-400">
+                            {gaList.length > 0
+                              ? `${gaList.slice(0, 3).join(', ')}${gaList.length > 3 ? ` (+${gaList.length - 3})` : ''}`
+                              : 'Keine GAs'}
                           </div>
-                          <div className="text-[11px] font-mono text-slate-500">
-                            {entry.maskVersion ?? '—'} · {renderLoadState(entry.loadStates?.applicationProgram)}
+                          <div className="text-[10px] text-slate-500 tabular-nums">
+                            {gaList.length} GAs · {rep.decodedParameterCount} gelesene Parameter
                           </div>
                         </td>
-                        <td className="py-2 px-3">
-                          {gaList.length > 0 ? (
-                            <div className="space-y-0.5">
-                              <div className="font-mono text-[11px] text-teal-700 dark:text-teal-400">
-                                {gaList.slice(0, 4).join(', ')}
-                                {gaList.length > 4 ? ` (+${gaList.length - 4})` : ''}
-                              </div>
-                              <div className="text-[10px] text-slate-500 tabular-nums">
-                                {gaList.length} GAs · {assocCount} KO-Verknüpfungen
-                              </div>
-                            </div>
-                          ) : (
-                            <span className="text-slate-400 text-[11px]">
-                              {recoveryMode ? 'Keine GAs programmiert' : '—'}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2 px-3">
-                          {entry.status === 'matched' && (
+                        <td className="py-2.5 px-3 space-y-1">
+                          {rep.status === 'matched' && (
                             <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
                               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              Im Projekt ({entry.matchingProjectDeviceName})
+                              Identisch ({rep.projectDevice?.name})
                             </span>
                           )}
-                          {entry.status === 'mismatch' && (
-                            <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
-                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              Abweichung ({entry.matchingProjectDeviceName})
-                            </span>
+                          {rep.status === 'mismatch' && (
+                            <div className="space-y-0.5">
+                              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                Abweichung ({rep.projectDevice?.name})
+                              </span>
+                              <ul className="list-disc pl-4 text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+                                {rep.deviations.map((devMsg, i) => (
+                                  <li key={i}>{devMsg}</li>
+                                ))}
+                              </ul>
+                            </div>
                           )}
-                          {entry.status === 'new' && (
+                          {rep.status === 'new' && (
                             <span className="text-sky-700 dark:text-sky-400 font-medium">
-                              Neu auf Bus
+                              Neu auf Bus (nicht im Projekt)
                             </span>
                           )}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <label htmlFor={`merge-act-${rep.physicalAddress}`} className="sr-only">
+                            Merge-Aktion für {rep.physicalAddress}
+                          </label>
+                          <select
+                            id={`merge-act-${rep.physicalAddress}`}
+                            value={currentAction}
+                            onChange={(e) =>
+                              setMergeActions((prev) => ({
+                                ...prev,
+                                [rep.physicalAddress]: e.target.value as BusMergeAction,
+                              }))
+                            }
+                            className="w-full min-w-[165px] px-2 py-1 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-slate-800 dark:text-slate-200"
+                          >
+                            {rep.status === 'new' && (
+                              <option value="add-new">Neu anlegen &amp; übernehmen</option>
+                            )}
+                            {rep.status !== 'new' && (
+                              <>
+                                <option value="merge-bus">Fehlende GAs &amp; Parameter mergen</option>
+                                <option value="overwrite-from-bus">Vom Bus überschreiben</option>
+                              </>
+                            )}
+                            <option value="skip">Überspringen</option>
+                          </select>
                         </td>
                       </tr>
                     );
@@ -581,47 +670,50 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
               </table>
             </div>
           )}
+
+          {deviationAnalysis && deviationAnalysis.projectOnlyDevices.length > 0 && (
+            <div className="px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/30 text-xs text-slate-600 dark:text-slate-300">
+              <span className="font-semibold text-slate-800 dark:text-slate-100">
+                Nur im Projekt (nicht auf dem Bus geantwortet):
+              </span>{' '}
+              {deviationAnalysis.projectOnlyDevices
+                .slice(0, 6)
+                .map((d) => `${d.areaAddress}.${d.lineAddress}.${d.deviceAddress} (${d.name})`)
+                .join(', ')}
+              {deviationAnalysis.projectOnlyDevices.length > 6
+                ? ` … (+${deviationAnalysis.projectOnlyDevices.length - 6} weitere)`
+                : ''}
+            </div>
+          )}
         </div>
 
         {/* Footer */}
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/60 dark:bg-slate-950/40">
           <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {reconciledEntries
-              ? `${reconciledEntries.length} erkannt · ${newEntries.length} neu · ${chosenEntries.length} ausgewählt`
+            {deviationAnalysis
+              ? `${reports.length} Bus-Gerät(e) geprüft · ${activeMergeDecisions.length} zum Merge ausgewählt`
               : 'Bereit für Bus-Scan'}
           </span>
           <div className="flex flex-wrap items-center gap-2">
-            {chosenEntries.length > 0 && recoveryMode && onRecoverIntoProject && (
-              <button
-                type="button"
-                onClick={handleRecoverIntoActive}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md whitespace-nowrap"
-              >
-                <History className="w-3.5 h-3.5" aria-hidden="true" />
-                In aktives Projekt wiederherstellen ({chosenEntries.length})
-              </button>
-            )}
-            {chosenEntries.length > 0 && recoveryMode && onCreateRecoveredProject && (
+            {reports.length > 0 && onCreateRecoveredProject && (
               <button
                 type="button"
                 onClick={handleCreateNewRecovered}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-md whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 rounded-md whitespace-nowrap"
               >
                 <FolderPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                Als neues Projekt wiederherstellen
+                Als neues Projekt anlegen
               </button>
             )}
-            {newEntries.length > 0 && !recoveryMode && (
-              <button
-                type="button"
-                disabled={selectedNewCount === 0}
-                onClick={handleImportSelectedNewOnly}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-md whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                {selectedNewCount} in Projekt übernehmen
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={activeMergeDecisions.length === 0}
+              onClick={handleExecuteMerge}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white rounded-md whitespace-nowrap"
+            >
+              <GitMerge className="w-3.5 h-3.5" aria-hidden="true" />
+              Auswahl mergen &amp; übernehmen ({activeMergeDecisions.length})
+            </button>
             <button
               type="button"
               onClick={onClose}
@@ -635,4 +727,5 @@ export const BusScanModal: React.FC<BusScanModalProps> = ({
     </div>
   );
 };
+
 

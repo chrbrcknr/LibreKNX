@@ -243,6 +243,7 @@ export class KnxDeviceProgrammer {
     }) => Promise<T>
   ): Promise<T> {
     const { srcPa } = this.assertReadyForManagement();
+    const isVirtual = this.gateway.getStatus().mode === 'virtual';
     const targetUint16 = paToUint16(targetPa);
     let txSeq = 0;
 
@@ -256,7 +257,7 @@ export class KnxDeviceProgrammer {
     this.gateway.sendRawCemi(connectFrame);
 
     // Small settle delay for device TPCI state transition
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, isVirtual ? 4 : 80));
 
     const sendAck = (seq: number) => {
       const ack = buildManagementCemiFrame({
@@ -487,10 +488,12 @@ export class KnxDeviceProgrammer {
       throw new Error('Maximal 64 Geräteadressen pro Bus-Scan-Durchgang erlaubt.');
     }
 
+    const isVirtual = this.gateway.getStatus().mode === 'virtual';
+    const probeTimeoutMs = isVirtual ? 25 : 320;
     const found: KnxBusDeviceInfo[] = [];
     for (let dev = start; dev <= end; dev++) {
       const pa = `${area}.${line}.${dev}`;
-      const info = await this.readDeviceInfo(pa, { probeTimeoutMs: 320 });
+      const info = await this.readDeviceInfo(pa, { probeTimeoutMs });
       if (info.reachable) {
         found.push(info);
       }
@@ -627,11 +630,12 @@ export class KnxDeviceProgrammer {
         }
 
         // Probe OpenKNX OFM Obj 159
+        const isVirtualMode = this.gateway.getStatus().mode === 'virtual';
         const ofmResp = await sess.sendApciWait({
           apci10: APCI_FUNCTION_PROPERTY_COMMAND,
           payload: Buffer.from([159, 100]),
           expectedApci10: APCI_FUNCTION_PROPERTY_STATE_RESPONSE,
-          timeoutMs: 350,
+          timeoutMs: isVirtualMode ? 30 : 350,
         });
         if (ofmResp && ofmResp.data.length >= 3 && ofmResp.data[2] === 0) {
           hasOpenKnxOfm = true;
@@ -680,10 +684,12 @@ export class KnxDeviceProgrammer {
       throw new Error('Maximal 64 Geräteadressen pro Bus-Recovery-Durchgang erlaubt.');
     }
 
+    const isVirtual = this.gateway.getStatus().mode === 'virtual';
+    const probeTimeoutMs = isVirtual ? 25 : 300;
     const found: KnxBusDeviceInfo[] = [];
     for (let dev = start; dev <= end; dev++) {
       const pa = `${area}.${line}.${dev}`;
-      const info = await this.recoverDeviceInfo(pa, { probeTimeoutMs: 300 });
+      const info = await this.recoverDeviceInfo(pa, { probeTimeoutMs });
       if (info.reachable) {
         found.push(info);
       }

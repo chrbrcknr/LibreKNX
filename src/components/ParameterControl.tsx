@@ -14,12 +14,16 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
   compact = false,
   onChange,
 }) => {
+  const isReadOnly = Boolean(param.readOnly);
+
   const showSlider =
+    !isReadOnly &&
     param.type === 'number' &&
     param.min !== undefined &&
     param.max !== undefined &&
     param.max - param.min > 1 &&
-    (param.uiHint === 'slider' || param.max - param.min <= 50000);
+    (param.uiHint === 'slider' ||
+      (param.min === 0 && param.max === 100 && param.unit === '%'));
 
   const useRadioWidget =
     param.type === 'select' &&
@@ -38,7 +42,7 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
     const useSegmented =
       !compact &&
       param.options.length <= 3 &&
-      param.options.every((o) => o.label.length <= 16);
+      param.options.every((o) => o.label.length <= 18);
 
     if (useSegmented) {
       return (
@@ -55,9 +59,10 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
                 key={opt.value}
                 type="button"
                 role="radio"
+                disabled={isReadOnly}
                 aria-checked={selected}
                 onClick={() => onChange(opt.value)}
-                className={`flex-1 px-2.5 py-1 text-xs rounded transition-colors truncate ${
+                className={`flex-1 px-2.5 py-1 text-xs rounded transition-colors truncate disabled:opacity-60 disabled:cursor-not-allowed ${
                   selected
                     ? 'bg-white dark:bg-slate-900 text-sky-700 dark:text-sky-300 font-semibold shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 font-medium'
@@ -76,14 +81,16 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
       <div
         role="radiogroup"
         aria-label={param.label}
-        className="space-y-1.5 py-0.5"
+        className="space-y-1 py-0.5"
       >
         {param.options.map((opt, optIdx) => {
           const selected = String(param.value) === opt.value;
           return (
             <label
               key={opt.value}
-              className={`flex items-center gap-2 px-2.5 py-1.5 rounded-md border text-xs cursor-pointer transition-colors ${
+              className={`flex items-center gap-2 px-2.5 py-1.5 rounded-md border text-xs transition-colors ${
+                isReadOnly ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'
+              } ${
                 selected
                   ? 'border-sky-300 dark:border-sky-700 bg-sky-50/70 dark:bg-sky-950/40 text-sky-950 dark:text-sky-100 font-medium'
                   : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
@@ -92,6 +99,7 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
               <input
                 id={optIdx === 0 ? `${inputId}-0` : undefined}
                 type="radio"
+                disabled={isReadOnly}
                 name={`radio-${inputId}-${param.id}`}
                 value={opt.value}
                 checked={selected}
@@ -118,12 +126,15 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
           id={inputId}
           type="button"
           role="switch"
+          disabled={isReadOnly}
           aria-checked={isChecked}
           aria-label={param.label}
           onClick={() =>
             onChange(isChecked ? param.options![0].value : param.options![1].value)
           }
-          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 ${
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 disabled:opacity-60 disabled:cursor-not-allowed ${
+            isReadOnly ? 'cursor-not-allowed' : 'cursor-pointer'
+          } ${
             isChecked
               ? 'bg-sky-600 dark:bg-sky-500'
               : 'bg-slate-300 dark:bg-slate-700'
@@ -147,9 +158,10 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
     return (
       <select
         id={inputId}
+        disabled={isReadOnly}
         value={String(param.value)}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 outline-none transition-colors"
+        className="w-full min-w-0 px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 outline-none transition-colors disabled:opacity-65 disabled:cursor-not-allowed"
       >
         {param.options.map((opt) => (
           <option key={opt.value} value={opt.value}>
@@ -168,10 +180,13 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
           id={inputId}
           type="button"
           role="switch"
+          disabled={isReadOnly}
           aria-checked={isChecked}
           aria-label={param.label}
           onClick={() => onChange(!isChecked)}
-          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 ${
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 disabled:opacity-60 disabled:cursor-not-allowed ${
+            isReadOnly ? 'cursor-not-allowed' : 'cursor-pointer'
+          } ${
             isChecked
               ? 'bg-sky-600 dark:bg-sky-500'
               : 'bg-slate-300 dark:bg-slate-700'
@@ -185,7 +200,7 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
           />
         </button>
         <span
-          className={`text-xs font-medium ${
+          className={`text-xs font-medium whitespace-nowrap ${
             isChecked
               ? 'text-sky-800 dark:text-sky-300'
               : 'text-slate-500 dark:text-slate-400'
@@ -204,12 +219,13 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
         : param.min ?? 0;
 
     return (
-      <div className="space-y-1.5">
+      <div className={showSlider ? 'space-y-1.5' : ''}>
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-stretch rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 focus-within:border-sky-500 focus-within:ring-2 focus-within:ring-sky-500/20 overflow-hidden transition-colors">
             <input
               id={inputId}
               type="number"
+              disabled={isReadOnly}
               min={param.min}
               max={param.max}
               value={String(param.value)}
@@ -218,7 +234,7 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
               }
               className={`${
                 compact ? 'w-20' : 'w-24'
-              } px-2.5 py-1.5 text-xs font-mono tabular-nums bg-transparent text-slate-900 dark:text-slate-100 outline-none`}
+              } px-2.5 py-1.5 text-xs font-mono tabular-nums bg-transparent text-slate-900 dark:text-slate-100 outline-none disabled:opacity-65 disabled:cursor-not-allowed`}
             />
             {param.unit && (
               <span className="px-2 flex items-center text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900 border-l border-slate-200 dark:border-slate-700 select-none">
@@ -227,7 +243,7 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
             )}
           </div>
           {param.min !== undefined && param.max !== undefined && (
-            <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500 tabular-nums">
+            <span className="text-[11px] font-mono text-slate-400 dark:text-slate-500 tabular-nums whitespace-nowrap">
               {param.min}–{param.max}
             </span>
           )}
@@ -258,17 +274,19 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
       <div className="flex items-center gap-2">
         <input
           type="color"
+          disabled={isReadOnly}
           aria-label={`${param.label} Farbauswahl`}
           value={hexColor}
           onChange={(e) => onChange(e.target.value.toUpperCase())}
-          className="w-7 h-7 p-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 cursor-pointer shrink-0"
+          className="w-7 h-7 p-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 cursor-pointer shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
         />
         <input
           id={inputId}
           type="text"
+          disabled={isReadOnly}
           value={String(param.value)}
           onChange={(e) => onChange(e.target.value)}
-          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 outline-none"
+          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 outline-none disabled:opacity-65 disabled:cursor-not-allowed"
         />
       </div>
     );
@@ -278,9 +296,10 @@ export const ParameterControl: React.FC<ParameterControlProps> = ({
     <input
       id={inputId}
       type="text"
+      disabled={isReadOnly}
       value={String(param.value)}
       onChange={(e) => onChange(e.target.value)}
-      className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 outline-none"
+      className="w-full min-w-0 px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 outline-none disabled:opacity-65 disabled:cursor-not-allowed"
     />
   );
 };

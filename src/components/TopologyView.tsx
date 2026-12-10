@@ -1,14 +1,17 @@
 import React, { useMemo, useState } from 'react';
-import { Network, Plus, Search, UploadCloud } from 'lucide-react';
-import { KnxProject } from '../types/knx';
+import { AlertTriangle, BookOpen, Download, Loader2, Network, Plus, Search, UploadCloud } from 'lucide-react';
+import { CatalogItem, KnxProject } from '../types/knx';
 import { formatPhysicalAddress } from '../utils/knxDpt';
+import { needsCatalogAssignment, suggestCatalogMatches } from '../core/catalogMatching';
 import { useResizableColumns } from '../hooks/useResizableColumns';
 import { ColumnResizeHandle, ResizableSplitHandle } from './ResizableDivider';
 
 interface TopologyViewProps {
   project: KnxProject;
+  catalog?: CatalogItem[];
   selectedDeviceId: string | null;
   searchQuery: string;
+  isReadingAllBus?: boolean;
   onSelectDevice: (id: string) => void;
   onOpenDeviceParameters: (id: string) => void;
   onProgramDevice: (id: string) => void;
@@ -16,12 +19,17 @@ interface TopologyViewProps {
   onAddLine: (areaId: string, address: number, name: string, medium: 'TP' | 'IP' | 'RF') => void;
   onOpenCatalog: () => void;
   onOpenBusScan: () => void;
+  onReadAllBusDevices?: () => void;
+  onBindSuggestedCatalog?: (deviceId: string, item: CatalogItem) => void;
+  onOpenCatalogForDevice?: (deviceId: string) => void;
 }
 
 export const TopologyView: React.FC<TopologyViewProps> = ({
   project,
+  catalog = [],
   selectedDeviceId,
   searchQuery,
+  isReadingAllBus = false,
   onSelectDevice,
   onOpenDeviceParameters,
   onProgramDevice,
@@ -29,6 +37,9 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
   onAddLine,
   onOpenCatalog,
   onOpenBusScan,
+  onReadAllBusDevices,
+  onBindSuggestedCatalog,
+  onOpenCatalogForDevice,
 }) => {
   const [selectedAreaId, setSelectedAreaId] = useState<string | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
@@ -63,19 +74,19 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
     resetWidths: resetColWidths,
     isModified: isColsModified,
   } = useResizableColumns(
-    'libreknx_topo_cols_v1',
+    'libreknx_topo_cols_v2',
     {
-      addr: 150,
-      name: 220,
-      vendor: 220,
-      adr: 52,
-      prg: 52,
-      par: 52,
-      grp: 52,
-      cfg: 52,
-      action: 110,
+      addr: 106,
+      name: 184,
+      vendor: 170,
+      adr: 38,
+      prg: 38,
+      par: 38,
+      grp: 38,
+      cfg: 38,
+      action: 96,
     },
-    44,
+    36,
     540
   );
 
@@ -317,30 +328,82 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
               <button
                 type="button"
                 onClick={() => onProgramAllLine(activeArea.address, activeLine.address)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-md transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
               >
                 <UploadCloud className="w-3.5 h-3.5" aria-hidden="true" />
                 Linie programmieren
               </button>
             )}
+            {onReadAllBusDevices && (
+              <button
+                type="button"
+                disabled={isReadingAllBus}
+                onClick={onReadAllBusDevices}
+                title="Alle erreichbaren Busteilnehmer auslesen, GAs wiederherstellen & Parameterwerte ins Projekt übernehmen"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-800 dark:text-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                {isReadingAllBus ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" aria-hidden="true" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                )}
+                {isReadingAllBus ? 'Lese Bus-Geräte…' : 'Alle Bus-Geräte auslesen'}
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenBusScan}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-md transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Search className="w-3.5 h-3.5 text-sky-600" aria-hidden="true" />
-              Bus scannen
+              Bus scannen &amp; Merge
             </button>
             <button
               type="button"
               onClick={onOpenCatalog}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               Gerät aus Katalog
             </button>
           </div>
         </div>
+
+        {/* Unlinked Catalog Warning & Suggestions Summary */}
+        {(() => {
+          const unlinked = filteredDevices.filter((d) => needsCatalogAssignment(d));
+          if (unlinked.length === 0) return null;
+          return (
+            <section
+              aria-label="Fehlende Katalogobjekt-Zuweisungen"
+              className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-amber-950 dark:text-amber-100">
+                    {unlinked.length} Gerät{unlinked.length === 1 ? ' hat' : 'e haben'} noch kein verknüpftes Katalogobjekt
+                  </div>
+                  <div className="text-amber-900/80 dark:text-amber-200/80">
+                    {catalog.length === 0
+                      ? 'Lade eine Hersteller-Produktdatenbank (.knxprod / XML) in den Katalog, um automatische Zuordnungsvorschläge zu erhalten.'
+                      : 'Anhand der Gerätebezeichnung passende Katalogvorschläge werden direkt in der Gerätetabelle angezeigt.'}
+                  </div>
+                </div>
+              </div>
+              {onOpenCatalogForDevice && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCatalogForDevice(unlinked[0].id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 hover:bg-amber-100/60 dark:hover:bg-amber-950/60 rounded-md whitespace-nowrap shrink-0"
+                >
+                  <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                  Katalog zuweisen
+                </button>
+              )}
+            </section>
+          );
+        })()}
 
         {/* Visual KNX Bus Schematic Bar */}
         <section
@@ -368,6 +431,7 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
                   dev.programming.Prg &&
                   dev.programming.Par &&
                   dev.programming.Grp;
+                const unlinked = needsCatalogAssignment(dev);
                 return (
                   <button
                     key={dev.id}
@@ -385,8 +449,8 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
                       <span className="font-semibold text-indigo-700 dark:text-indigo-400">
                         PA {addr}
                       </span>
-                      <span className={allOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-600'}>
-                        {allOk ? 'OK' : 'PRG'}
+                      <span className={unlinked ? 'text-amber-700 dark:text-amber-400' : allOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-600'}>
+                        {unlinked ? 'KAT?' : allOk ? 'OK' : 'PRG'}
                       </span>
                     </div>
                     <div className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate mt-0.5">
@@ -532,6 +596,8 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
                     !dev.programming.Prg ||
                     !dev.programming.Par ||
                     !dev.programming.Grp;
+                  const unlinked = needsCatalogAssignment(dev);
+                  const topMatch = unlinked ? suggestCatalogMatches(dev, catalog, 1)[0] : undefined;
 
                   return (
                     <tr
@@ -545,10 +611,10 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                       }`}
                     >
-                      <td className="py-2.5 px-4 font-mono font-semibold text-indigo-700 dark:text-indigo-400 tabular-nums whitespace-nowrap">
+                      <td className="py-2.5 px-4 font-mono font-semibold text-indigo-700 dark:text-indigo-400 tabular-nums whitespace-nowrap align-top">
                         PA {addr}
                       </td>
-                      <td className="py-2.5 px-4 truncate">
+                      <td className="py-2.5 px-4 align-top">
                         <button
                           type="button"
                           onClick={(e) => {
@@ -559,10 +625,55 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
                             e.stopPropagation();
                             onOpenDeviceParameters(dev.id);
                           }}
-                          className="font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-300 text-left truncate max-w-full"
+                          className="font-semibold text-slate-900 dark:text-slate-100 hover:text-sky-700 dark:hover:text-sky-300 text-left truncate max-w-full block"
                         >
                           {dev.name}
                         </button>
+                        {unlinked && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] leading-tight">
+                            <span className="font-medium text-amber-700 dark:text-amber-400">
+                              Kein Katalogobjekt
+                            </span>
+                            {topMatch ? (
+                              <>
+                                <span className="text-slate-400">·</span>
+                                <span
+                                  className="text-sky-800 dark:text-sky-300 truncate max-w-[160px]"
+                                  title={`${topMatch.item.name} (${topMatch.reason})`}
+                                >
+                                  Vorschlag: {topMatch.item.name}
+                                </span>
+                                {onBindSuggestedCatalog && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onBindSuggestedCatalog(dev.id, topMatch.item);
+                                    }}
+                                    onDoubleClick={(e) => e.stopPropagation()}
+                                    className="px-1.5 py-0.5 text-[10px] font-semibold bg-sky-700 hover:bg-sky-800 text-white rounded whitespace-nowrap"
+                                  >
+                                    Zuordnen
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              onOpenCatalogForDevice && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenCatalogForDevice(dev.id);
+                                  }}
+                                  onDoubleClick={(e) => e.stopPropagation()}
+                                  className="text-[10px] font-semibold text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap"
+                                >
+                                  Katalog wählen…
+                                </button>
+                              )
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td
                         title={`${dev.manufacturer} · ${dev.orderNumber}`}

@@ -647,6 +647,7 @@ export function parseKnxprodXmlFiles(
           rawVal: string;
           suffixText: string;
           accessNone: boolean;
+          readOnly: boolean;
           uiHint?: DeviceParameter['uiHint'];
           memorySpec?: Omit<KnxParameterMemoryRef, 'paramId'>;
         }
@@ -711,6 +712,7 @@ export function parseKnxprodXmlFiles(
           rawVal: pNode.attrs['Value'] ?? '',
           suffixText: trAttr(translations, pId, 'SuffixText', pNode.attrs['SuffixText'], appDefaultPrio),
           accessNone: pNode.attrs['Access'] === 'None',
+          readOnly: pNode.attrs['Access'] === 'ReadOnly',
           uiHint: mapEtsUiHint(pNode.attrs['UIHint']),
           memorySpec,
         });
@@ -723,7 +725,8 @@ export function parseKnxprodXmlFiles(
         typeRef: string,
         rawVal: string,
         suffixText: string,
-        paramUiHint?: DeviceParameter['uiHint']
+        paramUiHint?: DeviceParameter['uiHint'],
+        readOnly?: boolean
       ): DeviceParameter => {
         const ptInfo = paramTypes.get(typeRef);
         const unit = suffixText || ptInfo?.unit || undefined;
@@ -740,6 +743,7 @@ export function parseKnxprodXmlFiles(
             defaultValue: val,
             unit,
             uiHint,
+            readOnly: readOnly || undefined,
             options: ptInfo.options,
           };
         }
@@ -755,6 +759,7 @@ export function parseKnxprodXmlFiles(
             defaultValue: val,
             unit,
             uiHint,
+            readOnly: readOnly || undefined,
             min: ptInfo.min,
             max: ptInfo.max,
           };
@@ -768,6 +773,7 @@ export function parseKnxprodXmlFiles(
           defaultValue: rawVal,
           unit,
           uiHint,
+          readOnly: readOnly || undefined,
         };
       };
 
@@ -800,6 +806,9 @@ export function parseKnxprodXmlFiles(
         const accessNone =
           pRef.attrs['Access'] === 'None' ||
           (pRef.attrs['Access'] === undefined && base.accessNone);
+        const readOnly =
+          pRef.attrs['Access'] === 'ReadOnly' ||
+          (pRef.attrs['Access'] === undefined && base.readOnly);
         const refUiHint = mapEtsUiHint(pRef.attrs['UIHint']) ?? base.uiHint;
 
         const param = buildParameterObject(
@@ -809,7 +818,8 @@ export function parseKnxprodXmlFiles(
           typeRef,
           rawVal,
           suffixText,
-          refUiHint
+          refUiHint,
+          readOnly
         );
         const resolved: ResolvedParamRef = {
           param,
@@ -984,11 +994,23 @@ export function parseKnxprodXmlFiles(
       const condKey = (conds: ParamCondition[]) =>
         conds.map((c) => `${c.paramId}=${c.test}`).join('&');
 
-      const isInternalIdLabel = (txt: string) =>
-        /^(PB|CH|PS|MD)[-_]?\d+$/i.test(txt.trim()) || /^[-_=*·\s]+$/.test(txt.trim());
+      const isInternalIdLabel = (txt: string) => {
+        const t = txt.trim();
+        if (!t) return true;
+        return (
+          /^(PB|CH|PS|MD|BLK|GRP|PAGE)[-_ ]?\d+$/i.test(t) ||
+          /^(pb|blk|wrapper|container|internal)[-_ ]/i.test(t) ||
+          /^[-_=*·\s]+$/.test(t)
+        );
+      };
 
       const resolveNodeTitle = (node: XmlNode, textHint?: string): string => {
         const nodeId = node.attrs['Id'];
+        // Explicit Text="" in ETS means an invisible layout block
+        if (node.attrs['Text'] !== undefined && node.attrs['Text'].trim() === '') {
+          const translatedBlank = trAttr(translations, nodeId, 'Text', '', appDefaultPrio);
+          if (!translatedBlank) return '';
+        }
         const translatedText = trAttr(
           translations,
           nodeId,
@@ -1007,17 +1029,18 @@ export function parseKnxprodXmlFiles(
           const tpHint = resolveTextParamHint(node.attrs['TextParameterRefId']);
           if (tpHint) return tpHint;
         }
+        const rawName = node.attrs['Name'] || '';
         const translatedName = trAttr(
           translations,
           nodeId,
           'Name',
-          humanizeFallbackName(node.attrs['Name'] || ''),
+          humanizeFallbackName(rawName),
           appDefaultPrio
         );
-        if (translatedName && !isInternalIdLabel(translatedName)) {
+        if (translatedName && !isInternalIdLabel(translatedName) && !isInternalIdLabel(rawName)) {
           return cleanEtsDynamicText(translatedName, textHint);
         }
-        return textHint ? textHint.trim() : cleanEtsDynamicText(translatedName, textHint);
+        return textHint ? textHint.trim() : '';
       };
 
       const buildClusterFields = (
@@ -1025,22 +1048,28 @@ export function parseKnxprodXmlFiles(
         blockTrail: string[],
         separatorTitle: string | undefined
       ): { section?: string; subSection?: string; menuPath?: string[] } => {
-        const section = channelTitle || blockTrail[0] || undefined;
+        const cleanSeg = (s?: string) => s?.trim() || '';
+        const sameSeg = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+        const section = cleanSeg(channelTitle) || cleanSeg(blockTrail[0]) || undefined;
         const subParts: string[] = [];
         const menuParts: string[] = section ? [section] : [];
         const rawBlocks = channelTitle ? blockTrail : blockTrail.slice(1);
-        for (const b of rawBlocks) {
-          if (b && b !== section && subParts[subParts.length - 1] !== b) {
-            subParts.push(b);
-            menuParts.push(b);
-          }
+        for (const rawB of rawBlocks) {
+          const b = cleanSeg(rawB);
+          if (!b) continue;
+          if (section && subParts.length === 0 && sameSeg(b, section)) continue;
+          if (subParts.length > 0 && sameSeg(subParts[subParts.length - 1], b)) continue;
+          subParts.push(b);
+          menuParts.push(b);
         }
+        const sep = cleanSeg(separatorTitle);
         if (
-          separatorTitle &&
-          separatorTitle !== section &&
-          subParts[subParts.length - 1] !== separatorTitle
+          sep &&
+          (!section || !sameSeg(sep, section)) &&
+          (subParts.length === 0 || !sameSeg(subParts[subParts.length - 1], sep))
         ) {
-          subParts.push(separatorTitle);
+          subParts.push(sep);
         }
         return {
           section,
@@ -1057,6 +1086,27 @@ export function parseKnxprodXmlFiles(
       }
 
       const dynamicParamMemoryRefs: KnxParameterMemoryRef[] = [];
+      const reservedParamIds = new Set<string>();
+      const globalActiveParamIds = new Map<string, string>();
+
+      const allocateParamId = (
+        refId: string,
+        res: ResolvedParamRef,
+        modCtx?: ModuleContext,
+        preferredId?: string
+      ): string => {
+        const baseCandidate = preferredId ?? res.param.id;
+        let assignedId = baseCandidate;
+        if (reservedParamIds.has(assignedId)) {
+          assignedId = `${res.param.id}__${reservedParamIds.size}_${dynamicParams.length}`;
+        }
+        reservedParamIds.add(assignedId);
+        globalActiveParamIds.set(refId, assignedId);
+        if (modCtx) {
+          modCtx.paramIdMap.set(refId, assignedId);
+        }
+        return assignedId;
+      };
 
       const walkDynamic = (
         node: XmlNode,
@@ -1064,7 +1114,8 @@ export function parseKnxprodXmlFiles(
         blockTrail: string[],
         separatorRef: { current: string | undefined },
         condStack: ParamCondition[],
-        modCtx?: ModuleContext
+        modCtx?: ModuleContext,
+        scopeParamIds: Map<string, string> = new Map()
       ) => {
         if (dynamicParams.length >= MAX_IMPORTED_PARAMS && dynamicCos.length >= MAX_IMPORTED_COS) {
           return;
@@ -1072,8 +1123,9 @@ export function parseKnxprodXmlFiles(
 
         if (node.tag === 'ChannelIndependentBlock') {
           const nextSep = { current: undefined as string | undefined };
+          const nextScope = new Map(scopeParamIds);
           for (const ch of node.children) {
-            walkDynamic(ch, channelTitle, blockTrail, nextSep, condStack, modCtx);
+            walkDynamic(ch, channelTitle, blockTrail, nextSep, condStack, modCtx, nextScope);
           }
           return;
         }
@@ -1086,9 +1138,10 @@ export function parseKnxprodXmlFiles(
           const nextChannel =
             resolvedTitle && !isInternalIdLabel(resolvedTitle) ? resolvedTitle : channelTitle;
           const nextSep = { current: undefined as string | undefined };
+          const nextScope = new Map(scopeParamIds);
 
           for (const ch of node.children) {
-            walkDynamic(ch, nextChannel, blockTrail, nextSep, condStack, modCtx);
+            walkDynamic(ch, nextChannel, [], nextSep, condStack, modCtx, nextScope);
           }
           return;
         }
@@ -1100,27 +1153,49 @@ export function parseKnxprodXmlFiles(
           const blockTitle = resolveNodeTitle(node, textParamHint);
           const isInline = node.attrs['Inline'] === 'true';
 
+          // Pre-register direct ParameterRefRefs in this block so forward <choose> stays bound locally
+          const nextScope = new Map(scopeParamIds);
+          for (const ch of node.children) {
+            if (ch.tag === 'ParameterRefRef') {
+              const refId = ch.attrs['RefId'];
+              const res = refId ? paramRefMap.get(refId) : undefined;
+              if (!refId || !res || res.accessNone) continue;
+              const modPre = modCtx?.paramIdMap.get(refId);
+              if (modPre) {
+                nextScope.set(refId, modPre);
+              } else if (!nextScope.has(refId) || reservedParamIds.has(res.param.id)) {
+                const preId = allocateParamId(refId, res, modCtx);
+                nextScope.set(refId, preId);
+              }
+            }
+          }
+
           if (isInline) {
             const nextSep = {
               current:
-                blockTitle && !isInternalIdLabel(blockTitle) && blockTitle !== channelTitle
+                blockTitle &&
+                !isInternalIdLabel(blockTitle) &&
+                blockTitle.toLowerCase() !== (channelTitle ?? '').toLowerCase()
                   ? blockTitle
                   : separatorRef.current,
             };
             for (const ch of node.children) {
-              walkDynamic(ch, channelTitle, blockTrail, nextSep, condStack, modCtx);
+              walkDynamic(ch, channelTitle, blockTrail, nextSep, condStack, modCtx, nextScope);
             }
             return;
           }
 
-          const nextBlocks =
-            blockTitle && !isInternalIdLabel(blockTitle) && blockTitle !== channelTitle
-              ? [...blockTrail, blockTitle]
-              : blockTrail;
+          const lastBlock = blockTrail[blockTrail.length - 1] ?? '';
+          const shouldPushBlock =
+            Boolean(blockTitle) &&
+            !isInternalIdLabel(blockTitle) &&
+            blockTitle.toLowerCase() !== (channelTitle ?? '').toLowerCase() &&
+            blockTitle.toLowerCase() !== lastBlock.toLowerCase();
+          const nextBlocks = shouldPushBlock ? [...blockTrail, blockTitle] : blockTrail;
           const nextSep = { current: undefined as string | undefined };
 
           for (const ch of node.children) {
-            walkDynamic(ch, channelTitle, nextBlocks, nextSep, condStack, modCtx);
+            walkDynamic(ch, channelTitle, nextBlocks, nextSep, condStack, modCtx, nextScope);
           }
           return;
         }
@@ -1158,7 +1233,15 @@ export function parseKnxprodXmlFiles(
             Number.isFinite(rawCount) && rawCount > 1 ? Math.min(32, Math.floor(rawCount)) : 1;
           if (count <= 1) {
             for (const ch of node.children) {
-              walkDynamic(ch, channelTitle, blockTrail, separatorRef, condStack, modCtx);
+              walkDynamic(
+                ch,
+                channelTitle,
+                blockTrail,
+                separatorRef,
+                condStack,
+                modCtx,
+                scopeParamIds
+              );
             }
             return;
           }
@@ -1172,9 +1255,11 @@ export function parseKnxprodXmlFiles(
               const res = refId ? paramRefMap.get(refId) : undefined;
               if (!refId || !res || res.accessNone || repParamMap.has(refId)) continue;
               const inUse =
-                dynamicParams.some((p) => p.id === res.param.id) ||
+                reservedParamIds.has(res.param.id) ||
                 Array.from(repParamMap.values()).includes(res.param.id);
-              repParamMap.set(refId, inUse ? `${res.param.id}__r${repIdx}_${repPreIdx}` : res.param.id);
+              const assigned = inUse ? `${res.param.id}__r${repIdx}_${repPreIdx}` : res.param.id;
+              repParamMap.set(refId, assigned);
+              reservedParamIds.add(assigned);
               repPreIdx += 1;
             }
             const repCtx: ModuleContext = {
@@ -1183,8 +1268,10 @@ export function parseKnxprodXmlFiles(
               coOffset: modCtx?.coOffset ?? 0,
               paramIdMap: repParamMap,
             };
+            const repScope = new Map(scopeParamIds);
+            repParamMap.forEach((v, k) => repScope.set(k, v));
             for (const ch of node.children) {
-              walkDynamic(ch, channelTitle, blockTrail, separatorRef, condStack, repCtx);
+              walkDynamic(ch, channelTitle, blockTrail, separatorRef, condStack, repCtx, repScope);
             }
           }
           return;
@@ -1242,9 +1329,11 @@ export function parseKnxprodXmlFiles(
             const res = refId ? paramRefMap.get(refId) : undefined;
             if (!refId || !res || res.accessNone || preParamIdMap.has(refId)) continue;
             const inUse =
-              dynamicParams.some((p) => p.id === res.param.id) ||
+              reservedParamIds.has(res.param.id) ||
               Array.from(preParamIdMap.values()).includes(res.param.id);
-            preParamIdMap.set(refId, inUse ? `${res.param.id}__${preIdx}` : res.param.id);
+            const assigned = inUse ? `${res.param.id}__${preIdx}` : res.param.id;
+            preParamIdMap.set(refId, assigned);
+            reservedParamIds.add(assigned);
             preIdx += 1;
           }
 
@@ -1254,8 +1343,10 @@ export function parseKnxprodXmlFiles(
             coOffset,
             paramIdMap: preParamIdMap,
           };
+          const nextScope = new Map(scopeParamIds);
+          preParamIdMap.forEach((v, k) => nextScope.set(k, v));
           for (const ch of modDyn.children) {
-            walkDynamic(ch, channelTitle, blockTrail, separatorRef, condStack, nextCtx);
+            walkDynamic(ch, channelTitle, blockTrail, separatorRef, condStack, nextCtx, nextScope);
           }
           return;
         }
@@ -1279,10 +1370,12 @@ export function parseKnxprodXmlFiles(
 
         if (node.tag === 'choose') {
           const rawParamRefId = node.attrs['ParamRefId'];
-          const mappedParamRefId =
-            rawParamRefId && modCtx?.paramIdMap.get(rawParamRefId)
-              ? modCtx.paramIdMap.get(rawParamRefId)!
-              : rawParamRefId;
+          const mappedParamRefId = rawParamRefId
+            ? modCtx?.paramIdMap.get(rawParamRefId) ??
+              scopeParamIds.get(rawParamRefId) ??
+              globalActiveParamIds.get(rawParamRefId) ??
+              rawParamRefId
+            : undefined;
           const resolvedParam = rawParamRefId ? paramRefMap.get(rawParamRefId) : undefined;
           const explicitWhenTests = node.children
             .filter((c) => c.tag === 'when' && c.attrs['test'] !== undefined)
@@ -1294,8 +1387,17 @@ export function parseKnxprodXmlFiles(
             const testExpr = isDefault ? '__DEFAULT__' : child.attrs['test'] ?? '';
 
             if (!mappedParamRefId) {
+              const branchScope = new Map(scopeParamIds);
               for (const grand of child.children) {
-                walkDynamic(grand, channelTitle, blockTrail, separatorRef, condStack, modCtx);
+                walkDynamic(
+                  grand,
+                  channelTitle,
+                  blockTrail,
+                  separatorRef,
+                  condStack,
+                  modCtx,
+                  branchScope
+                );
               }
               continue;
             }
@@ -1308,8 +1410,17 @@ export function parseKnxprodXmlFiles(
                 isDefault ? explicitWhenTests : undefined
               );
               if (!passes) continue;
+              const branchScope = new Map(scopeParamIds);
               for (const grand of child.children) {
-                walkDynamic(grand, channelTitle, blockTrail, separatorRef, condStack, modCtx);
+                walkDynamic(
+                  grand,
+                  channelTitle,
+                  blockTrail,
+                  separatorRef,
+                  condStack,
+                  modCtx,
+                  branchScope
+                );
               }
               continue;
             }
@@ -1320,8 +1431,17 @@ export function parseKnxprodXmlFiles(
 
             const nextCondStack = [...condStack, nextCond];
             const branchSep = { current: separatorRef.current };
+            const branchScope = new Map(scopeParamIds);
             for (const grand of child.children) {
-              walkDynamic(grand, channelTitle, blockTrail, branchSep, nextCondStack, modCtx);
+              walkDynamic(
+                grand,
+                channelTitle,
+                blockTrail,
+                branchSep,
+                nextCondStack,
+                modCtx,
+                branchScope
+              );
             }
           }
           return;
@@ -1330,8 +1450,14 @@ export function parseKnxprodXmlFiles(
         if (node.tag === 'ParameterRefRef') {
           const refId = node.attrs['RefId'];
           const resolved = refId ? paramRefMap.get(refId) : undefined;
-          if (resolved && !resolved.accessNone && dynamicParams.length < MAX_IMPORTED_PARAMS) {
-            const key = `${modCtx?.instanceKey ?? ''}::${refId}::${condKey(condStack)}`;
+          if (
+            resolved &&
+            !resolved.accessNone &&
+            node.attrs['Access'] !== 'None' &&
+            dynamicParams.length < MAX_IMPORTED_PARAMS
+          ) {
+            const scopePathKey = `${channelTitle ?? ''}::${blockTrail.join('>')}`;
+            const key = `${modCtx?.instanceKey ?? scopePathKey}::${refId}::${condKey(condStack)}`;
             if (!seenDynamicParamKeys.has(key)) {
               seenDynamicParamKeys.add(key);
               const { section, subSection, menuPath } = buildClusterFields(
@@ -1339,17 +1465,18 @@ export function parseKnxprodXmlFiles(
                 blockTrail,
                 separatorRef.current
               );
-              const preAssigned = refId ? modCtx?.paramIdMap.get(refId) : undefined;
-              const alreadyUsedId = dynamicParams.some((p) => p.id === (preAssigned ?? resolved.param.id));
-              const assignedId = preAssigned
-                ? alreadyUsedId
-                  ? `${preAssigned}__${dynamicParams.length}`
-                  : preAssigned
-                : alreadyUsedId
-                ? `${resolved.param.id}__${dynamicParams.length}`
-                : resolved.param.id;
-              if (modCtx && refId && !preAssigned) {
-                modCtx.paramIdMap.set(refId, assignedId);
+              const scopedAssigned = refId
+                ? modCtx?.paramIdMap.get(refId) ?? scopeParamIds.get(refId)
+                : undefined;
+              const alreadyEmitted = scopedAssigned
+                ? dynamicParams.some((p) => p.id === scopedAssigned)
+                : false;
+              const assignedId =
+                scopedAssigned && !alreadyEmitted
+                  ? scopedAssigned
+                  : allocateParamId(refId!, resolved, modCtx);
+              if (refId) {
+                scopeParamIds.set(refId, assignedId);
               }
               const explicitTextHint =
                 resolveTextParamHint(node.attrs['TextParameterRefId']) ??
@@ -1359,6 +1486,8 @@ export function parseKnxprodXmlFiles(
                 explicitTextHint ?? modCtx?.textHint
               );
               const refRefUiHint = mapEtsUiHint(node.attrs['UIHint']) ?? resolved.param.uiHint;
+              const refRefReadOnly =
+                node.attrs['Access'] === 'ReadOnly' ? true : resolved.param.readOnly;
               const separatorInfo = pendingInfoRef.current;
               pendingInfoRef.current = undefined;
               dynamicParams.push({
@@ -1366,6 +1495,7 @@ export function parseKnxprodXmlFiles(
                 id: assignedId,
                 label: labelWithHint,
                 uiHint: refRefUiHint,
+                readOnly: refRefReadOnly || undefined,
                 separatorInfo,
                 section,
                 subSection,
@@ -1387,7 +1517,8 @@ export function parseKnxprodXmlFiles(
           const refId = node.attrs['RefId'];
           const resolved = refId ? coRefMap.get(refId) : undefined;
           if (resolved && dynamicCos.length < MAX_IMPORTED_COS) {
-            const key = `${modCtx?.instanceKey ?? ''}::${refId}::${condKey(condStack)}`;
+            const scopePathKey = `${channelTitle ?? ''}::${blockTrail.join('>')}`;
+            const key = `${modCtx?.instanceKey ?? scopePathKey}::${refId}::${condKey(condStack)}`;
             if (!seenDynamicCoKeys.has(key)) {
               seenDynamicCoKeys.add(key);
               const { section, subSection } = buildClusterFields(
@@ -1417,14 +1548,22 @@ export function parseKnxprodXmlFiles(
         }
 
         for (const ch of node.children) {
-          walkDynamic(ch, channelTitle, blockTrail, separatorRef, condStack, modCtx);
+          walkDynamic(
+            ch,
+            channelTitle,
+            blockTrail,
+            separatorRef,
+            condStack,
+            modCtx,
+            scopeParamIds
+          );
         }
       };
 
       const pendingInfoRef = { current: undefined as string | undefined };
       for (const dyn of dynamicNodes) {
         pendingInfoRef.current = undefined;
-        walkDynamic(dyn, undefined, [], { current: undefined }, []);
+        walkDynamic(dyn, undefined, [], { current: undefined }, [], undefined, new Map());
       }
 
       // Fallbacks when XML omits <Dynamic> or <ParameterRef>

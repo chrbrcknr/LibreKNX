@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEMO_PROJECTS, KNX_CATALOG } from './starterData';
-import { KnxDevice } from '../types/knx';
+import { DEMO_PROJECTS } from './starterData';
+import { CatalogItem, KnxDevice } from '../types/knx';
 import {
   copyCompatibleParameters,
   generateCommissioningPlan,
@@ -95,7 +95,29 @@ test('generateCommissioningPlan generates ETS steps, Linux knxd script, HA servi
 });
 
 test('resetDeviceParametersToDefaults restores catalog or type defaults and marks Par unprogrammed', () => {
-  const abbCatalog = KNX_CATALOG.find((c) => c.orderNumber === '2CDG110121R0011')!;
+  const abbCatalog: CatalogItem = {
+    id: 'CAT-TEST-ABB',
+    manufacturer: 'ABB',
+    name: 'ABB Jalousieaktor JRA/S 4.230.2.1',
+    orderNumber: '2CDG110121R0011',
+    category: 'Jalousieaktor',
+    medium: 'TP',
+    description: 'Testprodukt',
+    defaultComObjects: [],
+    defaultParameters: [
+      {
+        id: 'travel_time_ms',
+        name: 'travel_time_ms',
+        label: 'Gesamtfahrzeit Auf/Ab',
+        type: 'number',
+        value: 45000,
+        defaultValue: 45000,
+        min: 1000,
+        max: 120000,
+        unit: 'ms',
+      },
+    ],
+  };
   const abbDevice = structuredClone(
     DEMO_PROJECTS[0].devices.find((d) => d.orderNumber === '2CDG110121R0011')!
   );

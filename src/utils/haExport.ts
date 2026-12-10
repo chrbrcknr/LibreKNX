@@ -182,7 +182,7 @@ export async function generateHacsIntegrationZip(project: KnxProject): Promise<U
     iot_class: 'local_push',
     issue_tracker: 'https://github.com/libreknx/libreknx/issues',
     requirements: [],
-    version: '0.2.0',
+    version: '0.2.3',
   };
 
   const constPy = `"""Constants for the LibreKNX Home Assistant integration."""
