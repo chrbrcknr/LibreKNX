@@ -182,8 +182,7 @@ npm run build:ha      # Frontend bundle for Home Assistant -> custom_components/
 
 See [CHANGELOG.md](./CHANGELOG.md) for detailed release notes.
 
-## License, Trademarks & Safety
+## License & Safety
 
 - **License:** [MIT License](./LICENSE) — no GPL copyleft dependencies.
-- **Trademarks:** **KNX®** is a registered trademark of **KNX Association cvba** (Brussels). Technical references are strictly descriptive for interoperability.
 - **Electrical Safety:** Provided *"AS IS"* without warranty. Changes to live 230 V / 400 V installations and KNX systems must only be inspected and commissioned by qualified electricians according to applicable local standards.
