@@ -1,7 +1,7 @@
 {
   "name": "libreknx",
   "private": false,
-  "version": "0.2.3",
+  "version": "0.3.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -13,7 +13,7 @@
     "start": "node server.ts",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/*.test.ts"
+    "test": "tsx --test src/core/*.test.ts src/utils/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
